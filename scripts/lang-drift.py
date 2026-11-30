@@ -82,7 +82,7 @@ def main():
         collections.defaultdict(collections.Counter),
     )
     sessions = drifted = 0
-    for path in glob.glob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
+    for path in glob.iglob(os.path.expanduser("~/.claude/projects/*/*.jsonl")):
         if os.path.getmtime(path) < cut:
             continue
         found = blocks(path, since)

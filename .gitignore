@@ -52,3 +52,6 @@ tmp/
 worktrees/
 
 **/.claude/.cc-writes/
+
+**/.claude/settings.local.json
+/.startup-cache/

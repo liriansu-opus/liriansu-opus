@@ -362,7 +362,10 @@ source ~/.lki/scripts/git_aliases.bash
 
 # Select shell-specific hooks; prompt hooks belong only in interactive shells.
 _lki_shell=bash
-[ -n "${ZSH_VERSION:-}" ] && _lki_shell=zsh
+if [ -n "${ZSH_VERSION:-}" ]; then
+  _lki_shell=zsh
+  . "$HOME/.lki/scripts/startup.zsh"
+fi
 case $- in
   *i*)
     if checkCMD oh-my-posh; then
@@ -371,11 +374,15 @@ case $- in
       elif [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 2 ]; }; then
         # Keep PROMPT_COMMAND local to this Bash process.
         export -n PROMPT_COMMAND 2>/dev/null || true
-        eval "$(oh-my-posh init bash --config ~/.lki/.oh-my-posh.json)"
+        if ! checkCMD _lki_bash_init_posh || ! _lki_bash_init_posh ~/.lki/.oh-my-posh.json; then
+          eval "$(oh-my-posh init bash --config ~/.lki/.oh-my-posh.json)"
+        fi
       fi
     fi
     if checkCMD direnv; then
-      eval "$(direnv hook "$_lki_shell")"
+      if [ "$_lki_shell" != zsh ] || ! _lki_zsh_init_direnv; then
+        eval "$(direnv hook "$_lki_shell")"
+      fi
     fi
     ;;
 esac
@@ -384,9 +391,68 @@ esac
 if checkCMD pyenv; then
   # Installing Python or new executables can rehash explicitly; opening a shell
   # only needs the existing shims and shell integration.
-  eval "$(pyenv init - --no-rehash "$_lki_shell")"
+  if [ "$_lki_shell" = zsh ] && _lki_zsh_init_pyenv; then
+    :
+  elif [ "$_lki_shell" != bash ] || ! checkCMD _lki_bash_init_pyenv || ! _lki_bash_init_pyenv; then
+    eval "$(pyenv init - --no-rehash "$_lki_shell")"
+  fi
 fi
 unset _lki_shell
+
+# Put the global pyenv interpreter ahead of the shims. Each shim call forks a
+# chain of pyenv bash scripts, which makes every hook or statusline that runs
+# bare `python3` slow. Zsh restores shim selection for project overrides.
+# Pure shell: no subprocess, safe under bash, zsh (no NOMATCH) and sh.
+_lki_pyenv_bin_first () {
+  local root version best dir patch bin rest
+  root=${PYENV_ROOT:-$HOME/.pyenv}
+  [ -d "$root/versions" ] || return 0
+  if [ -n "${PYENV_VERSION:-}" ]; then
+    version=${PYENV_VERSION%%[: ]*}
+  elif [ -r "$root/version" ]; then
+    read -r version rest < "$root/version" || [ -n "$version" ]
+  fi
+  case $version in ''|system|*/*) return 0 ;; esac
+  bin=$root/versions/$version/bin
+  if [ ! -x "$bin/python3" ]; then
+    # A major.minor prefix such as 3.13: pick the highest numeric patch.
+    [ -n "${ZSH_VERSION:-}" ] && setopt local_options null_glob
+    best=
+    for dir in "$root/versions/$version".*; do
+      patch=${dir##*/}
+      patch=${patch#"$version".}
+      case $patch in ''|*[!0-9]*) continue ;; esac
+      [ -x "$dir/bin/python3" ] || continue
+      if [ -z "$best" ] || [ "$patch" -gt "$best" ]; then best=$patch; fi
+    done
+    [ -n "$best" ] || return 0
+    bin=$root/versions/$version.$best/bin
+  fi
+  # Move it to the front, even when a nested login shell put the shims first again.
+  rest=":$PATH:"
+  while :; do
+    case $rest in
+      *":$bin:"*) rest=${rest%%":$bin:"*}:${rest#*":$bin:"} ;;
+      *) break ;;
+    esac
+  done
+  rest=${rest#:}
+  rest=${rest%:}
+  PATH=$bin${rest:+:$rest}
+  export PATH
+  if [ -n "${ZSH_VERSION:-}" ]; then _lki_python_bin=$bin; fi
+}
+_lki_pyenv_bin_first
+unset -f _lki_pyenv_bin_first
+if [ -n "${ZSH_VERSION:-}" ]; then
+  if [ -n "${VIRTUAL_ENV:-}" ] && [ -d "$VIRTUAL_ENV/bin" ]; then
+    _lki_zsh_use_shims
+    path=("$VIRTUAL_ENV/bin" "${(@)path:#${(b)VIRTUAL_ENV}/bin}")
+  fi
+  _lki_zsh_python_directory
+  autoload -Uz add-zsh-hook
+  add-zsh-hook chpwd _lki_zsh_python_directory
+fi
 
 ## enable nvm
 # Keep NVM_DIR out of the Homebrew formula dir: it is a symlink into
@@ -401,16 +467,34 @@ fi
 # holder died; while this is 0 it never reclaims one and every later shell
 # blocks for the full 600s timeout.
 export NVM_INSTALL_LOCK_STALE=10
-if [ -s /opt/homebrew/opt/nvm/nvm.sh ]; then
+if [ -n "${BASH_VERSION:-}" ] && checkCMD _lki_bash_init_nvm && _lki_bash_init_nvm; then
+  :
+elif [ -n "${ZSH_VERSION:-}" ] && _lki_zsh_init_nvm; then
+  :
+elif [ -s /opt/homebrew/opt/nvm/nvm.sh ]; then
   \. /opt/homebrew/opt/nvm/nvm.sh
 elif [ -s "$NVM_DIR/nvm.sh" ]; then
   \. "$NVM_DIR/nvm.sh"
 fi
 
 ## auto-switch node version on cd
+_lki_find_nvmrc() {
+  local dir=$1
+  case $dir in /*) ;; *) return 1 ;; esac
+  while [ -n "$dir" ]; do
+    if [ -f "${dir%/}/.nvmrc" ]; then
+      _lki_rc=${dir%/}/.nvmrc
+      return 0
+    fi
+    [ "$dir" != / ] || break
+    dir=${dir%/*}
+    dir=${dir:-/}
+  done
+  return 1
+}
 _nvm_auto_use() {
-  local nvmrc_path
-  nvmrc_path="$(nvm_find_nvmrc 2>/dev/null)"
+  local _lki_rc nvmrc_path
+  if _lki_find_nvmrc "$PWD"; then nvmrc_path=$_lki_rc; fi
   if [ -n "$nvmrc_path" ]; then
     local nvmrc_node_version
     nvmrc_node_version=$(nvm version "$(cat "$nvmrc_path")")
@@ -422,7 +506,7 @@ _nvm_auto_use() {
     elif [ "$nvmrc_node_version" != "$(nvm version)" ]; then
       nvm use
     fi
-  elif [ -n "$(PWD=$OLDPWD nvm_find_nvmrc 2>/dev/null)" ] && [ "$(nvm version)" != "$(nvm version default)" ]; then
+  elif _lki_find_nvmrc "${OLDPWD:-}" && [ "$(nvm version)" != "$(nvm version default)" ]; then
     nvm use default
   fi
 }
@@ -432,7 +516,8 @@ if checkCMD nvm; then
 fi
 
 # --- WSL2 Proxy Auto Config ---
-if grep -qi microsoft /proc/version 2>/dev/null; then
+if [ -r /proc/version ] &&
+    grep -qi microsoft /proc/version 2>/dev/null; then
   WSL_HOST=$(ip route | awk '/default/ {print $3}')
   WSL_PROXY_PORT=3067
   WSL_PROXY_UP=0

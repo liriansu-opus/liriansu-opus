@@ -15,7 +15,7 @@ if [[ $# -gt 0 ]]; then
   TARGET="$1"
 fi
 
-mapfile -t FILES < <(grep -IUrl --color $'\r' "${TARGET}" | grep -v '.git/' || true)
+mapfile -t FILES < <(grep -IUrl --exclude-dir=.git --color $'\r' "${TARGET}" | grep -v '.git/' || true)
 
 if [[ "${FIX}" == "true" ]]; then
   if ! command -v dos2unix >/dev/null 2>&1; then

@@ -31,8 +31,6 @@ import json
 import os
 import re
 import sys
-import tempfile
-from pathlib import Path
 
 NUDGE_EVERY = 8
 
@@ -87,6 +85,8 @@ def prompt_lang(text):
 
 
 def state_path(session_id):
+    from pathlib import Path
+
     default = Path.home() / ".cache/lki/lang-guard"
     root = Path(os.environ.get("LKI_LANG_GUARD_DIR") or default)
     safe = re.sub(r"[^\w-]", "_", session_id or "unknown")
@@ -101,6 +101,8 @@ def load_state(session_id):
 
 
 def save_state(session_id, state):
+    import tempfile
+
     path = state_path(session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")

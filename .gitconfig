@@ -70,6 +70,7 @@
     filemode = false  # filemode is strange under windows
     ignorecase = false  # don't ignore case
     pager = less --raw-control-chars -x2
+	untrackedCache = true
 [color]
     ui = true
 [init]
