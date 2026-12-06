@@ -1,0 +1,110 @@
+{
+  "keychain_service": "my-org.agent.secrets",
+  "headers_helper": "~/.local/bin/mcp-headers-helper",
+  "stdio_bridge": "~/.local/bin/mcp-stdio-bridge",
+  "servers": {
+    "datadog": {
+      "url": "https://mcp.datadoghq.com/v1/mcp",
+      "auth": {
+        "type": "keychain_headers",
+        "headers": {
+          "DD-API-KEY": "DD_API_KEY",
+          "DD-APPLICATION-KEY": "DD_APP_KEY"
+        }
+      },
+      "replaces_claude_connectors": [
+        "claude.ai Datadog"
+      ],
+      "codex_enabled_tools": [
+        "search_datadog_logs",
+        "analyze_datadog_logs",
+        "search_datadog_spans",
+        "aggregate_spans",
+        "get_datadog_trace",
+        "search_datadog_metrics",
+        "get_datadog_metric",
+        "search_datadog_monitors",
+        "search_datadog_events",
+        "aggregate_events",
+        "search_datadog_rum_events",
+        "get_datadog_dashboard"
+      ]
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/mcp",
+      "auth": {
+        "type": "bearer",
+        "key": "LINEAR_API_KEY"
+      },
+      "replaces_claude_connectors": [
+        "claude.ai Linear"
+      ]
+    },
+    "mixpanel": {
+      "url": "https://mcp.mixpanel.com/mcp",
+      "auth": {
+        "type": "basic",
+        "username_key": "MIXPANEL_SA_USERNAME",
+        "password_key": "MIXPANEL_SA_SECRET"
+      },
+      "replaces_claude_connectors": [
+        "claude.ai Mixpanel"
+      ]
+    }
+  },
+  "targets": {
+    "claude": [
+      {
+        "name": "primary",
+        "claude_json": "~/.claude.json",
+        "settings_json": "~/.claude/settings.json",
+        "deny_connectors": [
+          "claude.ai ExampleConnectorA",
+          "claude.ai ExampleConnectorB"
+        ]
+      },
+      {
+        "name": "secondary",
+        "claude_json": "~/Library/Application Support/my-tool/account-b/home/.claude.json",
+        "settings_json": "~/Library/Application Support/my-tool/account-b/home/settings.json",
+        "deny_connectors": [
+          "claude.ai ExampleConnectorA",
+          "claude.ai ExampleConnectorB"
+        ],
+        "disable_plugins": [
+          "example-oauth-plugin@my-marketplace"
+        ]
+      }
+    ],
+    "antigravity": [
+      {
+        "name": "shared",
+        "mcp_config": "~/.gemini/config/mcp_config.json"
+      }
+    ],
+    "codex": [
+      {
+        "name": "primary",
+        "config_toml": "~/.codex/config.toml"
+      }
+    ],
+    "grok": [
+      {
+        "name": "primary",
+        "config_toml": "~/.grok/config.toml"
+      }
+    ]
+  },
+  "claude_worktree_profiles": {
+    "profile_json": "~/.config/agents/claude-code-slim.json",
+    "roots": [
+      "~/code/src/worktrees/my-project"
+    ],
+    "exclude_name_patterns": [
+      "audit",
+      "datadog",
+      "mixpanel",
+      "obs-investigate"
+    ]
+  }
+}
