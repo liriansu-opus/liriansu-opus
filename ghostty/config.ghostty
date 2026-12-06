@@ -1,0 +1,16 @@
+# Standalone Ghostty config.
+# Loaded via ~/Library/Application Support/com.mitchellh.ghostty/config -> here.
+copy-on-select = clipboard
+# Pin the palette so Stable and Nightly do not inherit build-specific defaults.
+theme = Apple System Colors
+font-family = Cascadia Code NF
+# CJK: pin all Han/kana/CJK-punct/fullwidth codepoints to one face. Otherwise
+# libghostty picks fallback per glyph via CoreText and some hanzi land on a
+# different weight (ghostty#12173/#9410).
+font-family = PingFang SC
+font-codepoint-map = U+4E00-U+9FFF,U+3400-U+4DBF,U+3000-U+303F,U+FF00-U+FFEF,U+3040-U+30FF=PingFang SC
+font-size = 15
+font-style = Light
+macos-option-as-alt = true
+# Push Ghostty's terminfo to SSH hosts instead of downgrading TERM everywhere.
+shell-integration-features = ssh-terminfo,ssh-env
