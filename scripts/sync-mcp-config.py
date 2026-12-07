@@ -15,6 +15,13 @@ Safety guarantees:
     in Keychain, existing OAuth entries for that server are preserved untouched.
   - Refuses to overwrite symlinks pointing into the public ~/.lki repository.
   - Validates every modified TOML file with stdlib tomllib before writing.
+
+Per-harness scoping:
+  - profile "on-demand": Claude skips it, Codex/Grok write enabled = false, and
+    Antigravity omits it entirely (agy spawns stdio servers even when they are
+    marked "disabled": true). Any leftover disabled Antigravity entry is pruned.
+  - exclude_harnesses: ["antigravity", ...] removes a server from the listed
+    harnesses (claude, antigravity, codex, grok) and keeps it for the rest.
 """
 
 from __future__ import annotations
@@ -147,6 +154,57 @@ def _server_profile(srv: dict[str, Any], srv_name: str) -> str:
     if profile not in ("always", "on-demand"):
         raise ValueError(f"Server '{srv_name}' has unsupported profile: {profile!r}")
     return profile
+
+
+KNOWN_HARNESSES = ("claude", "antigravity", "codex", "grok")
+
+
+def _server_excluded_harnesses(srv: dict[str, Any], srv_name: str) -> set[str]:
+    raw = srv.get("exclude_harnesses") or []
+    if not isinstance(raw, list) or not all(isinstance(h, str) for h in raw):
+        raise ValueError(f"Server '{srv_name}' exclude_harnesses must be a list of strings")
+    unknown = sorted(set(raw) - set(KNOWN_HARNESSES))
+    if unknown:
+        raise ValueError(f"Server '{srv_name}' has unknown exclude_harnesses: {unknown}")
+    return set(raw)
+
+
+def remove_toml_mcp_server(content: str, server_name: str) -> str:
+    """Drop [mcp_servers.<name>] and its subtables, preserving everything else."""
+    lines = content.splitlines(keepends=True)
+    # Match both [table] and [[array-of-tables]] headers so either ends a skipped section.
+    header_re = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$")
+    target_exact = f"mcp_servers.{server_name}"
+    target_quoted = f'mcp_servers."{server_name}"'
+    target_prefixes = (f"{target_exact}.", f"{target_quoted}.")
+
+    def _matches(section: str) -> bool:
+        sec = section.strip()
+        return sec in (target_exact, target_quoted) or sec.startswith(target_prefixes)
+
+    out_lines: list[str] = []
+    skipping = False
+    removed = False
+    for line in lines:
+        m = header_re.match(line)
+        if m:
+            matched = _matches(m.group(1))
+            if matched and not skipping:
+                while out_lines and out_lines[-1].strip() == "":
+                    out_lines.pop()
+                removed = True
+            elif not matched and skipping and out_lines:
+                out_lines.append("\n")
+            skipping = matched
+        if not skipping:
+            out_lines.append(line)
+    if not removed:
+        return content
+    new_content = "".join(out_lines)
+    if new_content and not new_content.endswith("\n"):
+        new_content += "\n"
+    tomllib.loads(new_content)
+    return new_content
 
 
 def upsert_toml_mcp_server(content: str, server_name: str, block: str) -> str:
@@ -293,6 +351,7 @@ def build_sync_plan(
     for srv_name, srv in servers_cfg.items():
         transport = _server_transport(srv, srv_name)
         profile = _server_profile(srv, srv_name)
+        _server_excluded_harnesses(srv, srv_name)
         if transport == "stdio" and not srv.get("auth"):
             ready_servers[srv_name] = []
         else:
@@ -304,7 +363,9 @@ def build_sync_plan(
                 notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
                 continue
         if profile == "on-demand":
-            notes.append(f"ON-DEMAND {srv_name}: disabled by default (enable per-session when needed)")
+            notes.append(
+                f"ON-DEMAND {srv_name}: disabled by default (omitted for antigravity; enable per-session when needed)"
+            )
 
     changes: list[PlannedChange] = []
     targets = config.get("targets") or {}
@@ -329,6 +390,9 @@ def build_sync_plan(
             claude_active: list[str] = []
             for srv_name in ready_servers:
                 srv = servers_cfg[srv_name]
+                if "claude" in _server_excluded_harnesses(srv, srv_name):
+                    mcp_servers.pop(srv_name, None)
+                    continue
                 if _server_profile(srv, srv_name) == "on-demand":
                     continue
                 transport = _server_transport(srv, srv_name)
@@ -371,6 +435,8 @@ def build_sync_plan(
                 srv = servers_cfg[srv_name]
                 if _server_profile(srv, srv_name) == "on-demand":
                     continue
+                if "claude" in _server_excluded_harnesses(srv, srv_name):
+                    continue
                 for replaced_conn in srv.get("replaces_claude_connectors", []):
                     if replaced_conn not in deny_list:
                         deny_list.append(replaced_conn)
@@ -402,12 +468,20 @@ def build_sync_plan(
         old_ag = _read_text_or_none(mcp_cfg_path)
         ag_data = json.loads(old_ag) if old_ag is not None else {"mcpServers": {}}
         ag_servers = dict(ag_data.get("mcpServers") or {})
+        # Antigravity still spawns stdio servers marked "disabled": true, so a
+        # disabled entry is a process leak. Omit instead of writing disabled.
+        ag_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
-            disabled = _server_profile(srv, srv_name) == "on-demand"
+            if _server_profile(srv, srv_name) == "on-demand" or "antigravity" in _server_excluded_harnesses(
+                srv, srv_name
+            ):
+                ag_servers.pop(srv_name, None)
+                continue
+            ag_active.append(srv_name)
             if _server_transport(srv, srv_name) == "stdio":
                 ag_entry: dict[str, Any] = {
-                    "disabled": disabled,
+                    "disabled": False,
                     "command": srv["command"],
                     "args": list(srv.get("args") or []),
                 }
@@ -416,11 +490,16 @@ def build_sync_plan(
                 ag_servers[srv_name] = ag_entry
             else:
                 ag_servers[srv_name] = {
-                    "disabled": disabled,
+                    "disabled": False,
                     "command": stdio_bridge_bin,
                     "args": [srv_name],
                 }
         # Deferred servers are intentionally untouched so active OAuth keeps working!
+        pruned = sorted(n for n, e in ag_servers.items() if isinstance(e, dict) and e.get("disabled") is True)
+        for name in pruned:
+            del ag_servers[name]
+        if pruned:
+            notes.append(f"PRUNED antigravity/{acct_name}: disabled entries {pruned} (agy spawns them anyway)")
         ag_data["mcpServers"] = ag_servers
         new_ag = _dump_json(ag_data)
         changes.append(
@@ -429,7 +508,7 @@ def build_sync_plan(
                 kind="antigravity_mcp",
                 old_text=old_ag,
                 new_text=new_ag,
-                summary=f"antigravity/{acct_name} mcp_config.json ({', '.join(ready_servers) or 'none'})",
+                summary=f"antigravity/{acct_name} mcp_config.json ({', '.join(ag_active) or 'none'})",
             )
         )
 
@@ -444,8 +523,13 @@ def build_sync_plan(
             notes.append(f"SKIP codex/{acct_name}: file does not exist ({toml_path})")
             continue
         new_cx = old_cx
+        codex_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
+            if "codex" in _server_excluded_harnesses(srv, srv_name):
+                new_cx = remove_toml_mcp_server(new_cx, srv_name)
+                continue
+            codex_active.append(srv_name)
             enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
             if _server_transport(srv, srv_name) == "stdio":
                 block = _format_toml_stdio_block(
@@ -473,7 +557,7 @@ def build_sync_plan(
                 kind="codex_toml",
                 old_text=old_cx,
                 new_text=new_cx,
-                summary=f"codex/{acct_name} config.toml ({', '.join(ready_servers) or 'none'})",
+                summary=f"codex/{acct_name} config.toml ({', '.join(codex_active) or 'none'})",
             )
         )
 
@@ -488,8 +572,13 @@ def build_sync_plan(
             notes.append(f"SKIP grok/{acct_name}: file does not exist ({toml_path})")
             continue
         new_gk = old_gk
+        grok_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
+            if "grok" in _server_excluded_harnesses(srv, srv_name):
+                new_gk = remove_toml_mcp_server(new_gk, srv_name)
+                continue
+            grok_active.append(srv_name)
             enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
             if _server_transport(srv, srv_name) == "stdio":
                 block = _format_toml_stdio_block(
@@ -515,7 +604,7 @@ def build_sync_plan(
                 kind="grok_toml",
                 old_text=old_gk,
                 new_text=new_gk,
-                summary=f"grok/{acct_name} config.toml ({', '.join(ready_servers) or 'none'})",
+                summary=f"grok/{acct_name} config.toml ({', '.join(grok_active) or 'none'})",
             )
         )
 

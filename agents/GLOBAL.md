@@ -30,6 +30,6 @@
 
 - Tier 0 (CLI and API first): Prefer CLI tools, direct HTTP calls, and existing remote MCP servers over any browser or GUI automation.
 - Tier 1A (Default web): Use the built-in Orca browser CLI (`orca tab`, `snapshot`, `click`, `fill`, `screenshot`) for local dev pages, public docs, and visual checks. It carries zero static MCP token overhead and does not steal desktop focus.
-- Tier 1B (Authenticated Chrome): Use the `chrome-devtools` MCP (`--slim --autoConnect`, 3 tools: `navigate`, `evaluate`, `screenshot`) only when an existing logged-in Chrome profile or live DevTools inspection is required.
+- Tier 1B (Authenticated Chrome): Use the `chrome-devtools` MCP (`--slim --autoConnect`, 3 tools: `navigate`, `evaluate`, `screenshot`; synced to Claude, Codex and Grok, not Antigravity) only when an existing logged-in Chrome profile or live DevTools inspection is required.
 - Tier 1C (Headless E2E): Keep Playwright MCP (`--headless --isolated`) disabled by default (`on-demand`); enable it per session only for multi-step or cross-browser E2E runs.
 - Tier 2 (Native macOS desktop fallback): Use the `peekaboo` CLI on demand only when a native macOS app or OS dialog has no CLI, API, or web surface. Inspect read-only via the accessibility tree before acting; never trigger destructive actions, credential or Keychain prompts, payments, or external messages without explicit confirmation.

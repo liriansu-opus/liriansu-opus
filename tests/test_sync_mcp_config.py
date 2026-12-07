@@ -471,7 +471,8 @@ class SyncMcpConfigTests(unittest.TestCase):
             )
             self.assertNotIn("playwright", ca_j["mcpServers"])
 
-            # Antigravity gets chrome-devtools disabled=False and playwright disabled=True with env
+            # Antigravity gets chrome-devtools; on-demand playwright is omitted entirely,
+            # because agy spawns stdio servers even when they are marked "disabled": true.
             agy_after = json.loads(Path(cfg["targets"]["antigravity"][0]["mcp_config"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 agy_after["mcpServers"]["chrome-devtools"],
@@ -481,15 +482,8 @@ class SyncMcpConfigTests(unittest.TestCase):
                     "args": ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"],
                 },
             )
-            self.assertEqual(
-                agy_after["mcpServers"]["playwright"],
-                {
-                    "disabled": True,
-                    "command": "npx",
-                    "args": ["-y", "@playwright/mcp@latest", "--headless", "--isolated"],
-                    "env": {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw"},
-                },
-            )
+            self.assertNotIn("playwright", agy_after["mcpServers"])
+            self.assertFalse(any(e.get("disabled") is True for e in agy_after["mcpServers"].values()))
 
             # Codex gets chrome-devtools (enabled, 3 tools, timeout) and playwright (enabled=false, env subtable)
             codex_parsed = tomllib.loads(Path(cfg["targets"]["codex"][0]["config_toml"]).read_text(encoding="utf-8"))
@@ -534,6 +528,82 @@ class SyncMcpConfigTests(unittest.TestCase):
                 {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw2"},
             )
 
+    def test_antigravity_prunes_disabled_and_exclude_harnesses_removes_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._build_fixture(root)
+            stdio_args = ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"]
+            cfg["servers"]["chrome-devtools"] = {
+                "transport": "stdio",
+                "profile": "always",
+                "command": "npx",
+                "args": stdio_args,
+                "exclude_harnesses": ["antigravity", "grok"],
+            }
+            cfg["servers"]["playwright"] = {
+                "transport": "stdio",
+                "profile": "on-demand",
+                "command": "npx",
+                "args": ["-y", "@playwright/mcp@latest"],
+            }
+            # Stale entries written by an older sync run, plus an unmanaged disabled one.
+            agy_path = Path(cfg["targets"]["antigravity"][0]["mcp_config"])
+            agy = json.loads(agy_path.read_text(encoding="utf-8"))
+            agy["mcpServers"]["chrome-devtools"] = {"disabled": False, "command": "npx", "args": stdio_args}
+            agy["mcpServers"]["playwright"] = {
+                "disabled": True,
+                "command": "npx",
+                "args": ["-y", "@playwright/mcp@latest"],
+            }
+            agy["mcpServers"]["unmanaged-off"] = {"disabled": True, "serverUrl": "https://example.org/mcp"}
+            agy["mcpServers"]["unmanaged-on"] = {"disabled": False, "serverUrl": "https://example.org/on"}
+            agy_path.write_text(json.dumps(agy, indent=2) + "\n", encoding="utf-8")
+            grok_path = Path(cfg["targets"]["grok"][0]["config_toml"])
+            grok_path.write_text(
+                grok_path.read_text(encoding="utf-8")
+                + '\n[mcp_servers.chrome-devtools]\ncommand = "npx"\n\n[mcp_servers.chrome-devtools.env]\nA = "1"\n'
+                + '\n[mcp_servers.keep]\ncommand = "keep"\n',
+                encoding="utf-8",
+            )
+            present_keys = {"DD_API_KEY", "DD_APP_KEY"}
+
+            plan = SYNC_MOD.build_sync_plan(cfg, has_secret_fn=present_keys.__contains__, repo_root=root / "pub")
+            self.assertTrue(any(n.startswith("PRUNED antigravity/shared") for n in plan.notes))
+            ag_change = next(c for c in plan.changes if c.kind == "antigravity_mcp")
+            self.assertIn("(datadog)", ag_change.summary)
+            SYNC_MOD.apply_sync_plan(plan, backup_root=root / "backups")
+
+            agy_after = json.loads(agy_path.read_text(encoding="utf-8"))["mcpServers"]
+            self.assertEqual(sorted(agy_after), ["datadog", "linear", "mixpanel", "unmanaged-on"])
+
+            # Claude and Codex still get chrome-devtools; Grok had its stale block removed.
+            ca_j = json.loads(Path(cfg["targets"]["claude"][0]["claude_json"]).read_text(encoding="utf-8"))
+            self.assertIn("chrome-devtools", ca_j["mcpServers"])
+            codex_parsed = tomllib.loads(Path(cfg["targets"]["codex"][0]["config_toml"]).read_text(encoding="utf-8"))
+            self.assertIn("chrome-devtools", codex_parsed["mcp_servers"])
+            grok_parsed = tomllib.loads(grok_path.read_text(encoding="utf-8"))
+            self.assertNotIn("chrome-devtools", grok_parsed["mcp_servers"])
+            self.assertEqual(grok_parsed["mcp_servers"]["keep"], {"command": "keep"})
+            self.assertEqual(grok_parsed["models"], {"default": "grok-test"})
+
+            plan2 = SYNC_MOD.build_sync_plan(cfg, has_secret_fn=present_keys.__contains__, repo_root=root / "pub")
+            self.assertEqual([c.path for c in plan2.changes if c.changed], [])
+
+    def test_remove_toml_mcp_server_keeps_neighbours(self) -> None:
+        src = (
+            '# top\nmodel = "m"\n\n'
+            '[mcp_servers.gone]\ncommand = "x"\n\n[mcp_servers.gone.env]\nA = "1"\n\n'
+            '[[profiles]]\nname = "a"\n\n'
+            '[mcp_servers.keep]\ncommand = "k"\n'
+        )
+        out = SYNC_MOD.remove_toml_mcp_server(src, "gone")
+        parsed = tomllib.loads(out)
+        self.assertNotIn("gone", parsed["mcp_servers"])
+        self.assertEqual(parsed["mcp_servers"]["keep"], {"command": "k"})
+        self.assertEqual(parsed["profiles"], [{"name": "a"}])
+        self.assertEqual(out, '# top\nmodel = "m"\n\n[[profiles]]\nname = "a"\n\n[mcp_servers.keep]\ncommand = "k"\n')
+        self.assertEqual(SYNC_MOD.remove_toml_mcp_server(out, "gone"), out)
+
     def test_invalid_transport_or_profile_raises(self) -> None:
         cfg_bad_transport = {
             "servers": {"x": {"transport": "grpc", "command": "foo"}},
@@ -555,6 +625,13 @@ class SyncMcpConfigTests(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             SYNC_MOD.build_sync_plan(cfg_missing_cmd, has_secret_fn=lambda _: False)
+
+        cfg_bad_harness = {
+            "servers": {"x": {"transport": "stdio", "command": "foo", "exclude_harnesses": ["vscode"]}},
+            "targets": {},
+        }
+        with self.assertRaises(ValueError):
+            SYNC_MOD.build_sync_plan(cfg_bad_harness, has_secret_fn=lambda _: False)
 
 
 if __name__ == "__main__":

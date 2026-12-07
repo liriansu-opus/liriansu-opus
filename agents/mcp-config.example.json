@@ -54,6 +54,9 @@
     "chrome-devtools": {
       "transport": "stdio",
       "profile": "always",
+      "exclude_harnesses": [
+        "antigravity"
+      ],
       "command": "npx",
       "args": [
         "-y",
