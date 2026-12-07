@@ -431,6 +431,131 @@ class SyncMcpConfigTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 SYNC_MOD.build_sync_plan(cfg, has_secret_fn=lambda _: False, repo_root=pub)
 
+    def test_stdio_always_and_on_demand_profiles_across_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._build_fixture(root)
+            cfg["servers"]["chrome-devtools"] = {
+                "transport": "stdio",
+                "profile": "always",
+                "command": "npx",
+                "args": ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"],
+                "codex_enabled_tools": ["evaluate", "navigate", "screenshot"],
+                "startup_timeout_sec": 30,
+            }
+            cfg["servers"]["playwright"] = {
+                "transport": "stdio",
+                "profile": "on-demand",
+                "command": "npx",
+                "args": ["-y", "@playwright/mcp@latest", "--headless", "--isolated"],
+                "env": {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw"},
+            }
+            present_keys = {"DD_API_KEY", "DD_APP_KEY"}
+
+            plan = SYNC_MOD.build_sync_plan(cfg, has_secret_fn=present_keys.__contains__, repo_root=root / "pub")
+            self.assertEqual(sorted(plan.ready_servers), ["chrome-devtools", "datadog", "playwright"])
+            self.assertEqual(sorted(plan.deferred_servers), ["linear", "mixpanel"])
+
+            _, backup_dir = SYNC_MOD.apply_sync_plan(plan, backup_root=root / "backups")
+            assert backup_dir is not None
+
+            # Claude gets always-on stdio chrome-devtools, skips on-demand playwright
+            ca_j = json.loads(Path(cfg["targets"]["claude"][0]["claude_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                ca_j["mcpServers"]["chrome-devtools"],
+                {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"],
+                },
+            )
+            self.assertNotIn("playwright", ca_j["mcpServers"])
+
+            # Antigravity gets chrome-devtools disabled=False and playwright disabled=True with env
+            agy_after = json.loads(Path(cfg["targets"]["antigravity"][0]["mcp_config"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                agy_after["mcpServers"]["chrome-devtools"],
+                {
+                    "disabled": False,
+                    "command": "npx",
+                    "args": ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"],
+                },
+            )
+            self.assertEqual(
+                agy_after["mcpServers"]["playwright"],
+                {
+                    "disabled": True,
+                    "command": "npx",
+                    "args": ["-y", "@playwright/mcp@latest", "--headless", "--isolated"],
+                    "env": {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw"},
+                },
+            )
+
+            # Codex gets chrome-devtools (enabled, 3 tools, timeout) and playwright (enabled=false, env subtable)
+            codex_parsed = tomllib.loads(Path(cfg["targets"]["codex"][0]["config_toml"]).read_text(encoding="utf-8"))
+            self.assertEqual(codex_parsed["mcp_servers"]["chrome-devtools"]["command"], "npx")
+            self.assertEqual(
+                codex_parsed["mcp_servers"]["chrome-devtools"]["args"],
+                ["-y", "chrome-devtools-mcp@latest", "--slim", "--autoConnect"],
+            )
+            self.assertEqual(
+                codex_parsed["mcp_servers"]["chrome-devtools"]["enabled_tools"],
+                ["evaluate", "navigate", "screenshot"],
+            )
+            self.assertEqual(codex_parsed["mcp_servers"]["chrome-devtools"]["startup_timeout_sec"], 30)
+            self.assertNotIn("enabled", codex_parsed["mcp_servers"]["chrome-devtools"])
+            self.assertIs(codex_parsed["mcp_servers"]["playwright"]["enabled"], False)
+            self.assertEqual(
+                codex_parsed["mcp_servers"]["playwright"]["env"],
+                {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw"},
+            )
+
+            # Grok gets chrome-devtools (no codex_enabled_tools) and playwright (enabled=false, env)
+            grok_parsed = tomllib.loads(Path(cfg["targets"]["grok"][0]["config_toml"]).read_text(encoding="utf-8"))
+            self.assertEqual(grok_parsed["mcp_servers"]["chrome-devtools"]["command"], "npx")
+            self.assertNotIn("enabled_tools", grok_parsed["mcp_servers"]["chrome-devtools"])
+            self.assertIs(grok_parsed["mcp_servers"]["playwright"]["enabled"], False)
+            self.assertEqual(
+                grok_parsed["mcp_servers"]["playwright"]["env"],
+                {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw"},
+            )
+
+            # Idempotent re-plan has 0 changes even with env subtables
+            plan2 = SYNC_MOD.build_sync_plan(cfg, has_secret_fn=present_keys.__contains__, repo_root=root / "pub")
+            self.assertEqual([c for c in plan2.changes if c.changed], [])
+
+            # Updating an existing stdio server with env subtable replaces cleanly without duplicate sections
+            cfg["servers"]["playwright"]["env"] = {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw2"}
+            plan3 = SYNC_MOD.build_sync_plan(cfg, has_secret_fn=present_keys.__contains__, repo_root=root / "pub")
+            SYNC_MOD.apply_sync_plan(plan3, backup_root=root / "backups")
+            codex_parsed3 = tomllib.loads(Path(cfg["targets"]["codex"][0]["config_toml"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                codex_parsed3["mcp_servers"]["playwright"]["env"],
+                {"PLAYWRIGHT_BROWSERS_PATH": "/tmp/pw2"},
+            )
+
+    def test_invalid_transport_or_profile_raises(self) -> None:
+        cfg_bad_transport = {
+            "servers": {"x": {"transport": "grpc", "command": "foo"}},
+            "targets": {},
+        }
+        with self.assertRaises(ValueError):
+            SYNC_MOD.build_sync_plan(cfg_bad_transport, has_secret_fn=lambda _: False)
+
+        cfg_bad_profile = {
+            "servers": {"x": {"transport": "stdio", "profile": "sometimes", "command": "foo"}},
+            "targets": {},
+        }
+        with self.assertRaises(ValueError):
+            SYNC_MOD.build_sync_plan(cfg_bad_profile, has_secret_fn=lambda _: False)
+
+        cfg_missing_cmd = {
+            "servers": {"x": {"transport": "stdio"}},
+            "targets": {},
+        }
+        with self.assertRaises(ValueError):
+            SYNC_MOD.build_sync_plan(cfg_missing_cmd, has_secret_fn=lambda _: False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,33 @@
       "replaces_claude_connectors": [
         "claude.ai Mixpanel"
       ]
+    },
+    "chrome-devtools": {
+      "transport": "stdio",
+      "profile": "always",
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--slim",
+        "--autoConnect"
+      ],
+      "codex_enabled_tools": [
+        "evaluate",
+        "navigate",
+        "screenshot"
+      ]
+    },
+    "playwright": {
+      "transport": "stdio",
+      "profile": "on-demand",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest",
+        "--headless",
+        "--isolated"
+      ]
     }
   },
   "targets": {

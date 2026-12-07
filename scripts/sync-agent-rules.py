@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sync public + optional local private agent rules into Codex and Gemini configs."""
+"""Sync public + optional local private agent rules into Codex, Gemini, and Grok configs."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ DEFAULT_PRIVATE = Path.home() / ".config" / "agents" / "private.md"
 DEFAULT_TARGETS = (
     Path.home() / ".codex" / "AGENTS.md",
     Path.home() / ".gemini" / "GEMINI.md",
+    Path.home() / ".grok" / "AGENTS.md",
 )
 
 HEADER = (
@@ -85,7 +86,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="targets",
         action="append",
         type=Path,
-        help="Destination file path (repeatable). Defaults to Codex and Gemini global files.",
+        help="Destination file path (repeatable). Defaults to Codex, Gemini, and Grok global files.",
     )
     parser.add_argument(
         "--check",

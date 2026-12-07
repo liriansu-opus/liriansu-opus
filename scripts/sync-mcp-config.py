@@ -69,24 +69,84 @@ def _toml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _toml_key(name: str) -> str:
+    return name if re.match(r"^[A-Za-z0-9_-]+$", name) else _toml_quote(name)
+
+
 def _format_toml_server_block(
     server_name: str,
     *,
     url: str,
     helper_key: str,
     helper_cmd: str,
+    enabled: bool | None = None,
     enabled_tools: list[str] | None = None,
 ) -> str:
-    header_key = server_name if re.match(r"^[A-Za-z0-9_-]+$", server_name) else _toml_quote(server_name)
+    header_key = _toml_key(server_name)
     lines = [
         f"[mcp_servers.{header_key}]",
         f"url = {_toml_quote(url)}",
         f"{helper_key} = {_toml_quote(helper_cmd)}",
     ]
+    if enabled is False:
+        lines.append("enabled = false")
     if enabled_tools:
         items = ", ".join(_toml_quote(t) for t in enabled_tools)
         lines.append(f"enabled_tools = [{items}]")
     return "\n".join(lines) + "\n"
+
+
+def _format_toml_stdio_block(
+    server_name: str,
+    *,
+    command: str,
+    args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+    enabled: bool | None = None,
+    enabled_tools: list[str] | None = None,
+    startup_timeout_sec: int | None = None,
+) -> str:
+    header_key = _toml_key(server_name)
+    lines = [
+        f"[mcp_servers.{header_key}]",
+        f"command = {_toml_quote(command)}",
+    ]
+    if args is not None:
+        items = ", ".join(_toml_quote(a) for a in args)
+        lines.append(f"args = [{items}]")
+    if enabled is False:
+        lines.append("enabled = false")
+    if enabled_tools:
+        items = ", ".join(_toml_quote(t) for t in enabled_tools)
+        lines.append(f"enabled_tools = [{items}]")
+    if startup_timeout_sec is not None:
+        lines.append(f"startup_timeout_sec = {int(startup_timeout_sec)}")
+    if env:
+        lines.append("")
+        lines.append(f"[mcp_servers.{header_key}.env]")
+        for k, v in env.items():
+            lines.append(f"{_toml_key(str(k))} = {_toml_quote(str(v))}")
+    return "\n".join(lines) + "\n"
+
+
+def _server_transport(srv: dict[str, Any], srv_name: str) -> str:
+    transport = str(srv.get("transport", "http")).strip().lower()
+    if transport not in ("http", "stdio"):
+        raise ValueError(f"Server '{srv_name}' has unsupported transport: {transport!r}")
+    if transport == "stdio":
+        cmd = srv.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f"Stdio server '{srv_name}' must define a non-empty 'command'")
+    elif not isinstance(srv.get("url"), str) or not srv["url"].strip():
+        raise ValueError(f"HTTP server '{srv_name}' must define a non-empty 'url'")
+    return transport
+
+
+def _server_profile(srv: dict[str, Any], srv_name: str) -> str:
+    profile = str(srv.get("profile", "always")).strip().lower()
+    if profile not in ("always", "on-demand"):
+        raise ValueError(f"Server '{srv_name}' has unsupported profile: {profile!r}")
+    return profile
 
 
 def upsert_toml_mcp_server(content: str, server_name: str, block: str) -> str:
@@ -116,6 +176,8 @@ def upsert_toml_mcp_server(content: str, server_name: str, block: str) -> str:
                 if m_next and not _matches(m_next.group(1)):
                     break
                 i += 1
+            if i < len(lines):
+                out_lines.append("\n")
             continue
         out_lines.append(lines[i])
         i += 1
@@ -228,13 +290,21 @@ def build_sync_plan(
     deferred_servers: dict[str, list[str]] = {}
     notes: list[str] = []
 
-    for srv_name in servers_cfg:
-        ready, missing = helper.check_server_ready(srv_name, config, has_fn=has_secret_fn)
-        if ready:
+    for srv_name, srv in servers_cfg.items():
+        transport = _server_transport(srv, srv_name)
+        profile = _server_profile(srv, srv_name)
+        if transport == "stdio" and not srv.get("auth"):
             ready_servers[srv_name] = []
         else:
-            deferred_servers[srv_name] = missing
-            notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
+            ready, missing = helper.check_server_ready(srv_name, config, has_fn=has_secret_fn)
+            if ready:
+                ready_servers[srv_name] = []
+            else:
+                deferred_servers[srv_name] = missing
+                notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
+                continue
+        if profile == "on-demand":
+            notes.append(f"ON-DEMAND {srv_name}: disabled by default (enable per-session when needed)")
 
     changes: list[PlannedChange] = []
     targets = config.get("targets") or {}
@@ -249,20 +319,35 @@ def build_sync_plan(
             if _points_into_repo(p, repo_root):
                 raise RuntimeError(f"Refusing to overwrite symlink pointing into public repo: {p}")
 
-        # 1a. .claude.json -> user-level mcpServers for ready servers only
+        # 1a. .claude.json -> user-level mcpServers for ready always-on servers only
         old_cj = _read_text_or_none(claude_json)
         if old_cj is None:
             notes.append(f"SKIP claude/{acct_name} .claude.json: file does not exist ({claude_json})")
         else:
             data = json.loads(old_cj)
             mcp_servers = dict(data.get("mcpServers") or {})
+            claude_active: list[str] = []
             for srv_name in ready_servers:
                 srv = servers_cfg[srv_name]
-                mcp_servers[srv_name] = {
-                    "type": "http",
-                    "url": srv["url"],
-                    "headersHelper": f"{headers_helper_bin} {srv_name}",
-                }
+                if _server_profile(srv, srv_name) == "on-demand":
+                    continue
+                transport = _server_transport(srv, srv_name)
+                if transport == "stdio":
+                    entry: dict[str, Any] = {
+                        "type": "stdio",
+                        "command": srv["command"],
+                        "args": list(srv.get("args") or []),
+                    }
+                    if srv.get("env"):
+                        entry["env"] = {str(k): str(v) for k, v in srv["env"].items()}
+                    mcp_servers[srv_name] = entry
+                else:
+                    mcp_servers[srv_name] = {
+                        "type": "http",
+                        "url": srv["url"],
+                        "headersHelper": f"{headers_helper_bin} {srv_name}",
+                    }
+                claude_active.append(srv_name)
             data["mcpServers"] = mcp_servers
             new_cj = _dump_json(data)
             changes.append(
@@ -271,7 +356,7 @@ def build_sync_plan(
                     kind="claude_json",
                     old_text=old_cj,
                     new_text=new_cj,
-                    summary=f"claude/{acct_name} mcpServers ({', '.join(ready_servers) or 'none'})",
+                    summary=f"claude/{acct_name} mcpServers ({', '.join(claude_active) or 'none'})",
                 )
             )
 
@@ -283,7 +368,10 @@ def build_sync_plan(
             sdata = json.loads(old_sj)
             deny_list = list(acct.get("deny_connectors") or [])
             for srv_name in ready_servers:
-                for replaced_conn in servers_cfg[srv_name].get("replaces_claude_connectors", []):
+                srv = servers_cfg[srv_name]
+                if _server_profile(srv, srv_name) == "on-demand":
+                    continue
+                for replaced_conn in srv.get("replaces_claude_connectors", []):
                     if replaced_conn not in deny_list:
                         deny_list.append(replaced_conn)
             sdata["deniedMcpServers"] = _merge_denied_mcp_servers(sdata.get("deniedMcpServers") or [], deny_list)
@@ -315,11 +403,23 @@ def build_sync_plan(
         ag_data = json.loads(old_ag) if old_ag is not None else {"mcpServers": {}}
         ag_servers = dict(ag_data.get("mcpServers") or {})
         for srv_name in ready_servers:
-            ag_servers[srv_name] = {
-                "disabled": False,
-                "command": stdio_bridge_bin,
-                "args": [srv_name],
-            }
+            srv = servers_cfg[srv_name]
+            disabled = _server_profile(srv, srv_name) == "on-demand"
+            if _server_transport(srv, srv_name) == "stdio":
+                ag_entry: dict[str, Any] = {
+                    "disabled": disabled,
+                    "command": srv["command"],
+                    "args": list(srv.get("args") or []),
+                }
+                if srv.get("env"):
+                    ag_entry["env"] = {str(k): str(v) for k, v in srv["env"].items()}
+                ag_servers[srv_name] = ag_entry
+            else:
+                ag_servers[srv_name] = {
+                    "disabled": disabled,
+                    "command": stdio_bridge_bin,
+                    "args": [srv_name],
+                }
         # Deferred servers are intentionally untouched so active OAuth keeps working!
         ag_data["mcpServers"] = ag_servers
         new_ag = _dump_json(ag_data)
@@ -329,7 +429,7 @@ def build_sync_plan(
                 kind="antigravity_mcp",
                 old_text=old_ag,
                 new_text=new_ag,
-                summary=f"antigravity/{acct_name} mcp_config.json (bridge: {', '.join(ready_servers) or 'none'})",
+                summary=f"antigravity/{acct_name} mcp_config.json ({', '.join(ready_servers) or 'none'})",
             )
         )
 
@@ -346,13 +446,26 @@ def build_sync_plan(
         new_cx = old_cx
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
-            block = _format_toml_server_block(
-                srv_name,
-                url=srv["url"],
-                helper_key="http_headers_helper",
-                helper_cmd=f"{headers_helper_bin} {srv_name}",
-                enabled_tools=srv.get("codex_enabled_tools"),
-            )
+            enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
+            if _server_transport(srv, srv_name) == "stdio":
+                block = _format_toml_stdio_block(
+                    srv_name,
+                    command=srv["command"],
+                    args=list(srv.get("args") or []),
+                    env=srv.get("env"),
+                    enabled=enabled_flag,
+                    enabled_tools=srv.get("codex_enabled_tools"),
+                    startup_timeout_sec=srv.get("startup_timeout_sec"),
+                )
+            else:
+                block = _format_toml_server_block(
+                    srv_name,
+                    url=srv["url"],
+                    helper_key="http_headers_helper",
+                    helper_cmd=f"{headers_helper_bin} {srv_name}",
+                    enabled=enabled_flag,
+                    enabled_tools=srv.get("codex_enabled_tools"),
+                )
             new_cx = upsert_toml_mcp_server(new_cx, srv_name, block)
         changes.append(
             PlannedChange(
@@ -377,12 +490,24 @@ def build_sync_plan(
         new_gk = old_gk
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
-            block = _format_toml_server_block(
-                srv_name,
-                url=srv["url"],
-                helper_key="headers_helper",
-                helper_cmd=f"{headers_helper_bin} {srv_name}",
-            )
+            enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
+            if _server_transport(srv, srv_name) == "stdio":
+                block = _format_toml_stdio_block(
+                    srv_name,
+                    command=srv["command"],
+                    args=list(srv.get("args") or []),
+                    env=srv.get("env"),
+                    enabled=enabled_flag,
+                    startup_timeout_sec=srv.get("startup_timeout_sec"),
+                )
+            else:
+                block = _format_toml_server_block(
+                    srv_name,
+                    url=srv["url"],
+                    helper_key="headers_helper",
+                    helper_cmd=f"{headers_helper_bin} {srv_name}",
+                    enabled=enabled_flag,
+                )
             new_gk = upsert_toml_mcp_server(new_gk, srv_name, block)
         changes.append(
             PlannedChange(
