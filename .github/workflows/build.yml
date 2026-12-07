@@ -24,7 +24,8 @@ jobs:
         run: |
           bash -n .profile
           bash -n .githooks/pre-commit
+          # *.zsh is zsh-only (numeric globs like <->); bash -n cannot parse it.
           for file in scripts/* claude/skills/*/*.sh; do
-            [[ -f "$file" && "$file" != *.py ]] || continue
+            [[ -f "$file" && "$file" != *.py && "$file" != *.zsh ]] || continue
             bash -n "$file"
           done
