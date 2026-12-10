@@ -189,24 +189,24 @@ class SyncOAuthBridgeTests(unittest.TestCase):
     def _outputs(self, plan) -> dict[str, str]:
         return {c.kind: c.new_text for c in plan.changes}
 
-    def test_deferred_without_tokens_prunes_everywhere(self) -> None:
+    def test_not_signed_in_oauth_stays_rendered_with_a_note(self) -> None:
+        # `kmcp serve` refuses without tokens, so the entry stays put and a later
+        # sign-in needs no sync.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = self._fixture(root)
             write_tokens(root / "auth", URL_B, "{broken")
             plan = SYNC.build_sync_plan(cfg, repo_root=root / "pub")
-            self.assertEqual(plan.ready_servers, {})
-            self.assertEqual(sorted(plan.deferred_servers), ["svc-a", "svc-b"])
-            self.assertTrue(any("kmcp login svc-a" in n for n in plan.notes))
+            self.assertEqual(sorted(plan.ready_servers), ["svc-a", "svc-b"])
+            self.assertEqual(plan.deferred_servers, {})
+            self.assertTrue(any(n.startswith("NOT SIGNED IN svc-a") and "kmcp login svc-a" in n for n in plan.notes))
             out = self._outputs(plan)
-            self.assertEqual(json.loads(out["claude_json"])["mcpServers"], {})
-            settings = json.loads(out["claude_settings"])
-            self.assertEqual(settings["deniedMcpServers"], [])
-            self.assertEqual(settings["enabledPlugins"], {"keep@mkt": True})
-            self.assertEqual(list(json.loads(out["antigravity_mcp"])["mcpServers"]), ["other"])
-            self.assertNotIn("svc-a", tomllib.loads(out["codex_toml"]).get("mcp_servers", {}))
+            self.assertEqual(sorted(json.loads(out["claude_json"])["mcpServers"]), ["svc-a", "svc-b"])
+            self.assertEqual(json.loads(out["claude_settings"])["enabledPlugins"], {"keep@mkt": True})
+            self.assertEqual(sorted(json.loads(out["antigravity_mcp"])["mcpServers"]), ["other", "svc-a", "svc-b"])
+            self.assertEqual(tomllib.loads(out["codex_toml"])["mcp_servers"]["svc-a"]["command"], "/opt/bin/kmcp")
             self.assertEqual(tomllib.loads(out["codex_toml"])["model"], "m")
-            self.assertNotIn("svc-b", tomllib.loads(out["grok_toml"]).get("mcp_servers", {}))
+            self.assertEqual(tomllib.loads(out["grok_toml"])["mcp_servers"]["svc-b"]["command"], "/opt/bin/kmcp")
 
     def test_ready_writes_stdio_wrapper_to_all_four_harnesses(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,8 +215,8 @@ class SyncOAuthBridgeTests(unittest.TestCase):
             auth_dir = str(root / "auth")
             write_tokens(root / "auth", URL_A, {"access_token": "x", "refresh_token": "y"})
             plan = SYNC.build_sync_plan(cfg, repo_root=root / "pub")
-            self.assertEqual(sorted(plan.ready_servers), ["svc-a"])
-            self.assertEqual(sorted(plan.deferred_servers), ["svc-b"])
+            self.assertEqual(sorted(plan.ready_servers), ["svc-a", "svc-b"])
+            self.assertEqual(plan.deferred_servers, {})
             expected_args = [
                 "serve",
                 URL_A,
@@ -242,13 +242,13 @@ class SyncOAuthBridgeTests(unittest.TestCase):
             )
             self.assertNotIn("headersHelper", json.dumps(claude))
             denied = [d["serverName"] for d in json.loads(out["claude_settings"])["deniedMcpServers"]]
-            self.assertEqual(denied, ["claude.ai SvcA"])
+            self.assertIn("claude.ai SvcA", denied)
 
             agy = json.loads(out["antigravity_mcp"])["mcpServers"]
             self.assertEqual(agy["svc-a"]["command"], "/opt/bin/kmcp")
             self.assertEqual(agy["svc-a"]["args"], expected_args)
             self.assertNotIn("serverUrl", agy["svc-a"])
-            self.assertNotIn("svc-b", agy)
+            self.assertEqual(agy["svc-b"]["command"], "/opt/bin/kmcp")
 
             codex = tomllib.loads(out["codex_toml"])["mcp_servers"]["svc-a"]
             self.assertEqual(codex["command"], "/opt/bin/kmcp")
@@ -260,7 +260,7 @@ class SyncOAuthBridgeTests(unittest.TestCase):
 
             grok = tomllib.loads(out["grok_toml"])["mcp_servers"]
             self.assertEqual(grok["svc-a"]["args"], expected_args)
-            self.assertNotIn("svc-b", grok)
+            self.assertIn("svc-b", grok)
 
     def test_json_semantic_compare_ignores_trailing_newline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

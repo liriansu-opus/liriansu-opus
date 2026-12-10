@@ -40,7 +40,7 @@ class McpjsonShadowTests(unittest.TestCase):
             "oauth_bridge": {"wrapper": "/opt/bin/kmcp", "config_dir": str(root / "tokens")},
             "servers": {
                 "obs": {"url": "https://obs.example.net/mcp", "auth": {"type": "bearer", "key": "OBS_API_KEY"}},
-                # Never signed in, so DEFERRED: pruned from mcpServers but still shadowed.
+                # Never signed in: still rendered (kmcp serve refuses without tokens) and shadowed.
                 "obs-signin": {
                     "url": "https://mcp.obs.example/v1/mcp",
                     "auth": {"type": "oauth_bridge", "callback_port": 39001},
@@ -62,13 +62,13 @@ class McpjsonShadowTests(unittest.TestCase):
             root = Path(tmp)
             cfg = self._fixture(root, disable_mcpjson_managed=True, disable_mcpjson_servers=["legacy-dup"])
             plan = self._plan(cfg)
-            self.assertIn("obs-signin", plan.deferred_servers)
+            self.assertNotIn("obs-signin", plan.deferred_servers)
             out = outputs(plan)
             settings = json.loads(out[root / "settings.json"])
             self.assertEqual(settings["disabledMcpjsonServers"], ["user-choice", "obs", "obs-signin", "legacy-dup"])
             self.assertEqual(settings["theme"], "dark")
             claude = json.loads(out[root / "claude.json"])
-            self.assertEqual(sorted(claude["mcpServers"]), ["obs"])
+            self.assertEqual(sorted(claude["mcpServers"]), ["obs", "obs-signin"])
 
     def test_off_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -27,9 +27,10 @@ OAuth bridge servers (auth.type "oauth_bridge"):
   - All harnesses run one pinned mcp-remote through `kmcp serve` against a
     shared token directory, so one browser sign-in (`kmcp login <name>`)
     serves every harness and account.
-  - READY only when the shared directory holds usable tokens for the server;
-    until then the server is DEFERRED and any stale entry for it is removed
-    from every harness, so nothing tries to sign in from a background session.
+  - Always rendered, signed in or not. `kmcp serve` refuses to start without
+    usable tokens and never opens a browser, so a missing sign-in costs one
+    clear "kmcp login <name>" error and no config churn: after a sign-in the
+    next session simply works, with no sync. Not-signed-in servers get a note.
 
   - auth.config_dir on one server gives it its own token directory. Two servers
     on the same URL (for example a vendor's production and staging projects)
@@ -696,8 +697,6 @@ def build_sync_plan(
 
     ready_servers: dict[str, list[str]] = {}
     deferred_servers: dict[str, list[str]] = {}
-    # Deferred oauth_bridge servers are removed everywhere instead of preserved.
-    prune_servers: set[str] = set()
     notes: list[str] = []
     managed = set(servers_cfg)
     _validate_oauth_bridge_layout(helper, config)
@@ -708,21 +707,19 @@ def build_sync_plan(
         _server_excluded_harnesses(srv, srv_name)
         if transport == "stdio" and not srv.get("auth"):
             ready_servers[srv_name] = []
+        elif _is_oauth_bridge(srv):
+            ready_servers[srv_name] = []
+            usable, reason = helper.oauth_bridge_status(srv_name, config)
+            if not usable:
+                wrapper = Path(helper.oauth_bridge_settings(config)["wrapper"]).name
+                notes.append(f"NOT SIGNED IN {srv_name}: {reason}; agents get a hint; run: {wrapper} login {srv_name}")
         else:
             ready, missing = helper.check_server_ready(srv_name, config, has_fn=has_secret_fn)
             if ready:
                 ready_servers[srv_name] = []
             else:
                 deferred_servers[srv_name] = missing
-                if _is_oauth_bridge(srv):
-                    prune_servers.add(srv_name)
-                    wrapper = Path(helper.oauth_bridge_settings(config)["wrapper"]).name
-                    notes.append(
-                        f"DEFERRED {srv_name}: {'; '.join(missing)} -> removed from all harnesses until "
-                        f"signed in; run: {wrapper} login {srv_name}"
-                    )
-                else:
-                    notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
+                notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
                 continue
         if profile == "on-demand":
             notes.append(
@@ -751,8 +748,6 @@ def build_sync_plan(
         else:
             data = json.loads(old_cj)
             mcp_servers = dict(data.get("mcpServers") or {})
-            for name in prune_servers:
-                mcp_servers.pop(name, None)
             claude_active: list[str] = []
             for srv_name in ready_servers:
                 srv = servers_cfg[srv_name]
@@ -847,8 +842,6 @@ def build_sync_plan(
         old_ag = _read_text_or_none(mcp_cfg_path)
         ag_data = json.loads(old_ag) if old_ag is not None else {"mcpServers": {}}
         ag_servers = dict(ag_data.get("mcpServers") or {})
-        for name in prune_servers:
-            ag_servers.pop(name, None)
         # Antigravity still spawns stdio servers marked "disabled": true, so a
         # disabled entry is a process leak. Omit instead of writing disabled.
         ag_active: list[str] = []
@@ -910,8 +903,6 @@ def build_sync_plan(
             notes.append(f"SKIP codex/{acct_name}: file does not exist ({toml_path})")
             continue
         new_cx = old_cx
-        for name in sorted(prune_servers):
-            new_cx = remove_toml_mcp_server(new_cx, name)
         codex_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
@@ -971,8 +962,6 @@ def build_sync_plan(
             notes.append(f"SKIP grok/{acct_name}: file does not exist ({toml_path})")
             continue
         new_gk = old_gk
-        for name in sorted(prune_servers):
-            new_gk = remove_toml_mcp_server(new_gk, name)
         grok_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
