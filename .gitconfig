@@ -101,3 +101,10 @@
 [credential "https://gist.github.com"]
     helper =
     helper = !gh auth git-credential
+[maintenance]
+    auto = false
+    autoDetach = false
+[gc]
+    auto = 0
+[fetch]
+    writeCommitGraph = false
