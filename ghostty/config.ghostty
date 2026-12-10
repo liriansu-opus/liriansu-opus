@@ -14,3 +14,5 @@ font-style = Light
 macos-option-as-alt = true
 # Push Ghostty's terminfo to SSH hosts instead of downgrading TERM everywhere.
 shell-integration-features = ssh-terminfo,ssh-env
+# Pass Cmd+V through to TUIs (e.g. Claude Code) when clipboard has no text or file URL.
+keybind = performable:super+v=paste_from_clipboard
