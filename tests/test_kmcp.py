@@ -20,11 +20,14 @@ TESTS_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = TESTS_DIR.parent / "scripts"
 WRAPPER = SCRIPTS_DIR / "kmcp.py"
 NOOPEN_HOOK = SCRIPTS_DIR / "kmcp.d" / "noopen.mjs"
+REFRESH_HOOK = SCRIPTS_DIR / "kmcp.d" / "refresh.mjs"
 SHIM_OPEN = SCRIPTS_DIR / "kmcp.d" / "bin" / "open"
 PINNED_MCP_REMOTE = Path(
     os.environ.get("MCP_REMOTE_BIN", "~/.local/share/mcp-remote/node_modules/.bin/mcp-remote")
 ).expanduser()
 NODE = shutil.which("node")
+# Keep every event these tests cause (and their subprocesses) out of the real log.
+os.environ["KMCP_EVENT_LOG"] = str(Path(tempfile.mkdtemp(prefix="kmcp-test-")) / "events.log")
 
 
 def _node_has_register_hooks() -> bool:
@@ -366,12 +369,20 @@ class WrapperGuardTests(unittest.TestCase):
             self.assertFalse(canary_log.exists())
 
     def test_serve_env_puts_guard_first_and_sets_dir(self) -> None:
-        env = WRAP.build_serve_env({"PATH": "/usr/bin", "BROWSER": "x"}, config_dir="/d", hint="h")
+        env = WRAP.build_serve_env(
+            {"PATH": "/usr/bin", "BROWSER": "x"}, config_dir="/d", hint="h", url=URL_A, name="svc-a"
+        )
         self.assertTrue(env["PATH"].startswith(str(SHIM_OPEN.parent)))
         self.assertEqual(env["MCP_REMOTE_CONFIG_DIR"], "/d")
         self.assertNotIn("BROWSER", env)
+        broker = json.loads(env["KMCP_BROKER_CMD"])
+        self.assertEqual(
+            broker[1:], [str(WRAPPER), "_exchange", "--url", URL_A, "--config-dir", "/d", "--name", "svc-a"]
+        )
+        self.assertEqual(env["KMCP_SERVER_NAME"], "svc-a")
         argv = WRAP.build_serve_command(node="/n", entry=Path("/e.js"), url=URL_A, port=40001)
-        self.assertEqual(argv, ["/n", "--import", NOOPEN_HOOK.as_uri(), "/e.js", URL_A, "40001"])
+        hooks = ["--import", NOOPEN_HOOK.as_uri(), "--import", REFRESH_HOOK.as_uri()]
+        self.assertEqual(argv, ["/n", *hooks, "/e.js", URL_A, "40001"])
 
     def test_serve_refuses_unpinned_mcp_remote_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -421,6 +432,122 @@ class WrapperGuardTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 3, proc.stderr)
             self.assertIn("kmcp login svc-a", proc.stderr)
             self.assertFalse(canary_log.exists())
+
+
+class RefreshBrokerTests(unittest.TestCase):
+    """exchange() is the only redeemer of refresh tokens; these pin its decisions."""
+
+    ENDPOINT = "https://auth.example.com/token"
+    NOW = 1_800_000_000.0
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.tokens = HELPER.oauth_tokens_path(URL_A, self.dir)
+        self.log = self.dir / "events.log"
+        self._old_log = os.environ.get("KMCP_EVENT_LOG")
+        os.environ["KMCP_EVENT_LOG"] = str(self.log)
+        self.sent: list[tuple[str, dict[str, str], str]] = []
+
+    def tearDown(self) -> None:
+        os.environ["KMCP_EVENT_LOG"] = self._old_log or ""
+        self.tmp.cleanup()
+
+    def _store(self, refresh: str, *, expires_in_s: float, access: str = "acc-1") -> None:
+        expires_at = int((self.NOW + expires_in_s) * 1000)
+        payload = {"access_token": access, "token_type": "bearer", "refresh_token": refresh, "expires_at": expires_at}
+        write_tokens(self.dir, URL_A, {**payload, "requested_scope": "read", "issuer": "https://auth.example.com"})
+
+    def _send(self, status: int, body: dict) -> object:
+        def send(url: str, headers: dict[str, str], form: str) -> tuple[int, str, str]:
+            self.sent.append((url, headers, form))
+            return status, "application/json", json.dumps(body)
+
+        return send
+
+    def _exchange(self, requested: str, send: object, **extra: str) -> dict:
+        form = f"grant_type=refresh_token&refresh_token={requested}&client_id=cid"
+        req = {"url": self.ENDPOINT, "headers": {"content-type": "x", "cookie": "drop-me", **extra}, "body": form}
+        return WRAP.exchange(req, url=URL_A, config_dir=str(self.dir), name="svc-a", send=send, clock=lambda: self.NOW)
+
+    def test_answers_from_disk_when_a_sibling_already_rotated(self) -> None:
+        self._store("ref-2", expires_in_s=3000, access="acc-2")
+        answer = self._exchange("ref-1", self._send(500, {}))
+        self.assertEqual(self.sent, [])
+        body = json.loads(answer["body"])
+        self.assertEqual((answer["status"], body["access_token"], body["refresh_token"]), (200, "acc-2", "ref-2"))
+        self.assertEqual(body["expires_in"], 3000)
+        self.assertIn("refresh-shared", self.log.read_text())
+
+    def test_redeems_newest_on_disk_and_saves_before_answering(self) -> None:
+        self._store("ref-2", expires_in_s=-10)
+        issued = {"access_token": "acc-3", "token_type": "bearer", "refresh_token": "ref-3", "expires_in": 3600}
+        answer = self._exchange("ref-1", self._send(200, issued))
+        self.assertEqual(len(self.sent), 1)
+        url, headers, form = self.sent[0]
+        self.assertEqual(url, self.ENDPOINT)
+        self.assertIn("refresh_token=ref-2", form)
+        self.assertNotIn("ref-1", form)
+        self.assertNotIn("cookie", headers)
+        saved = json.loads(self.tokens.read_text())
+        self.assertEqual((saved["access_token"], saved["refresh_token"]), ("acc-3", "ref-3"))
+        self.assertEqual(saved["expires_at"], int((self.NOW + 3600) * 1000))
+        self.assertEqual((saved["requested_scope"], saved["issuer"]), ("read", "https://auth.example.com"))
+        self.assertEqual(os.stat(self.tokens).st_mode & 0o777, 0o600)
+        self.assertEqual(answer["status"], 200)
+        log = self.log.read_text()
+        self.assertIn("refreshed expires_in=3600 rotated=yes caller_stale=yes endpoint=auth.example.com/token", log)
+        for secret in ("acc-", "ref-"):
+            self.assertNotIn(secret, log)
+
+    def test_live_token_with_same_refresh_still_refreshes(self) -> None:
+        # The caller holds what is on disk, so the server refused that bearer (401 path): refresh it.
+        self._store("ref-1", expires_in_s=3000)
+        issued = {"access_token": "acc-2", "token_type": "bearer", "expires_in": 60}
+        self._exchange("ref-1", self._send(200, issued))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(json.loads(self.tokens.read_text())["refresh_token"], "ref-1")  # not rotated: kept
+        self.assertIn("rotated=no", self.log.read_text())
+
+    def test_refusal_passes_through_and_leaves_the_file(self) -> None:
+        self._store("ref-1", expires_in_s=-10)
+        before = self.tokens.read_text()
+        answer = self._exchange("ref-1", self._send(400, {"error": "invalid_grant"}))
+        self.assertEqual(answer["status"], 400)
+        self.assertEqual(self.tokens.read_text(), before)
+        self.assertIn("refresh-refused status=400 error=invalid_grant", self.log.read_text())
+
+    def test_no_tokens_on_disk_or_bad_endpoint_never_sends(self) -> None:
+        with self.assertRaises(WRAP.BrokerError):
+            self._exchange("ref-1", self._send(200, {}))
+        self._store("ref-1", expires_in_s=-10)
+        req = {"url": "http://evil.example.com/token", "headers": {}, "body": "grant_type=refresh_token"}
+        with self.assertRaises(WRAP.BrokerError):
+            WRAP.exchange(req, url=URL_A, config_dir=str(self.dir), name="svc-a", send=self._send(200, {}))
+        not_refresh = {"url": self.ENDPOINT, "headers": {}, "body": '{"q": "grant_type=refresh_token"}'}
+        with self.assertRaises(WRAP.BrokerError):
+            WRAP.exchange(not_refresh, url=URL_A, config_dir=str(self.dir), name="svc-a", send=self._send(200, {}))
+        self.assertEqual(self.sent, [])
+
+    def test_lock_is_exclusive_across_descriptors(self) -> None:
+        held = WRAP.refresh_lock(self.dir, URL_A)
+        with held, self.assertRaises(WRAP.BrokerError), WRAP.refresh_lock(self.dir, URL_A, wait_s=0.2):
+            pass
+        with WRAP.refresh_lock(self.dir, URL_A, wait_s=0.2):
+            pass  # released with its holder
+
+    def test_exchange_cli_fails_like_a_network_error(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(WRAPPER), "_exchange", "--url", URL_A, "--config-dir", str(self.dir), "--name", "x"],
+            input=json.dumps({"url": self.ENDPOINT, "headers": {}, "body": "grant_type=refresh_token&refresh_token=r"}),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, WRAP.EXIT_BROKER_FAILED)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("refresh-failed reason=BrokerError", self.log.read_text())
 
 
 class KmcpCliTests(unittest.TestCase):
@@ -495,19 +622,74 @@ class KmcpCliTests(unittest.TestCase):
             cfg = self._config(Path(tmp))
             proc = self._run(["status", "--config", str(cfg)], self._env())
             self.assertEqual(proc.returncode, WRAP.EXIT_NOT_READY, proc.stderr)
-            lines = {
-                line.split()[0]: line for line in proc.stdout.splitlines() if line.startswith("  ") and line.split()
-            }
-            self.assertRegex(lines["keyed"], r"keychain\s+DEFERRED\s+missing KMCP_TEST_KEY_B")
-            self.assertIn("-> ksecret set KMCP_TEST_KEY_B", lines["keyed"])
+            out = proc.stdout.splitlines()
+            self.assertRegex(out[0], r"^SERVER\s+AUTH\s+STATE\s+SIGNED IN\s+ACCESS TOKEN\s+LAST REFRESH\s+NOTE$")
+            rows = [line for line in out[1:] if line.strip() and not line.startswith(("Agent", "Next"))]
+            lines = {line.split()[0]: line for line in rows}
+            self.assertRegex(lines["keyed"], r"key\s+missing key\s+-\s+-\s+-\s+ksecret set KMCP_TEST_KEY_B$")
             self.assertNotIn("KMCP_TEST_KEY_A", lines["keyed"])
-            self.assertRegex(lines["svc-a"], r"oauth\s+READY\s+signed in")
-            self.assertRegex(lines["svc-b"], r"oauth\s+DEFERRED\s+no tokens file yet\s+-> kmcp login svc-b")
-            self.assertRegex(lines["local"], r"none\s+READY\s+stdio, on-demand")
+            self.assertRegex(lines["svc-a"], r"oauth\s+ready\s+\?\s+no expiry\s+-$")
+            self.assertRegex(lines["svc-b"], r"oauth\s+needs login\s+-\s+-\s+-\s+km login svc-b, no tokens file yet$")
+            self.assertRegex(lines["local"], r"none\s+ready\s+-\s+-\s+-\s+stdio, on-demand$")
+            # The ACCESS TOKEN column starts at the same offset on every row.
+            col = out[0].index("ACCESS TOKEN")
+            for name in ("keyed", "svc-a", "svc-b", "local"):
+                self.assertEqual(lines[name][col - 2 : col], "  ", name)
+                self.assertNotEqual(lines[name][col], " ", name)
             self.assertIn("Agent configs: 0 targets, in sync.", proc.stdout)
-            self.assertIn("Next: ksecret set KMCP_TEST_KEY_B && kmcp login svc-b && kmcp sync", proc.stdout)
+            self.assertIn("Next: ksecret set KMCP_TEST_KEY_B && km login svc-b && km sync", proc.stdout)
             for leaked in (self.SECRET_VALUE, self.ACCESS_VALUE):
                 self.assertNotIn(leaked, proc.stdout + proc.stderr)
+
+    def test_status_times_signed_in_and_access_renewal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = json.loads(self._config(root).read_text(encoding="utf-8"))
+            auth = root / "auth"
+            now = 1_800_000_000.0
+            write_tokens(auth, URL_A, {"access_token": "a", "refresh_token": "r", "expires_at": (now + 5400) * 1000})
+            WRAP.record_login(str(auth), URL_A, now=now - 3 * 86400)
+            self.assertEqual(os.stat(WRAP.state_dir(auth) / WRAP.LOGINS_FILE).st_mode & 0o777, 0o600)
+            row = WRAP.server_status("svc-a", cfg, HELPER, now=now)
+            self.assertEqual((row["state"], row["signed_in"], row["access"]), ("ready", "3d ago", "renews in 1h"))
+            write_tokens(auth, URL_A, {"access_token": "a", "refresh_token": "r", "expires_at": (now - 60) * 1000})
+            self.assertEqual(WRAP.server_status("svc-a", cfg, HELPER, now=now)["access"], "renews on next use")
+            WRAP.record_login(str(auth), URL_B, now=now - 120)
+            self.assertEqual(
+                json.loads((WRAP.state_dir(auth) / WRAP.LOGINS_FILE).read_text())[URL_A], int(now - 3 * 86400)
+            )
+
+    def test_status_shows_last_refresh_outcome_from_the_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = json.loads(self._config(root).read_text(encoding="utf-8"))
+            log = root / "events.log"
+            log.write_text(
+                "2027-01-15T07:00:00Z svc-a pid=1 refreshed expires_in=60 rotated=yes\n"
+                "2027-01-15T07:20:00.123Z svc-a pid=2 sdk [mcp-sdk] noise\n"
+                "2027-01-15T07:30:00Z svc-a pid=3 refresh-refused status=400 error=invalid_grant\n"
+                "garbage line\n",
+                encoding="utf-8",
+            )
+            outcomes = WRAP.last_refresh_outcomes(log)
+            self.assertEqual(outcomes["svc-a"][0], "refused")
+            row = WRAP.server_status("svc-a", cfg, HELPER, now=outcomes["svc-a"][1] + 7200, refreshes=outcomes)
+            self.assertEqual(row["last_refresh"], "refused 2h ago")
+            self.assertEqual(WRAP.server_status("svc-b", cfg, HELPER, refreshes=outcomes)["last_refresh"], "-")
+
+    def test_server_name_alone_means_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(Path(tmp))
+            env = dict(self._env(), MCP_PRIVATE_CONFIG=str(cfg))
+            proc = self._run(["svc-a", "--no-sync-check"], env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual([ln.split()[0] for ln in proc.stdout.splitlines()], ["SERVER", "svc-a"])
+            self.assertIn("unknown server", self._run(["nope"], env).stderr)
+
+    def test_human_span_and_table(self) -> None:
+        spans = [WRAP.human_span(s) for s in (5, 600, 7200, 47 * 3600, 3 * 86400)]
+        self.assertEqual(spans, ["1m", "10m", "2h", "47h", "3d"])
+        self.assertEqual(WRAP.format_table(["A", "BB"], [["xyz", "1"], ["q", ""]]), ["A    BB", "xyz  1", "q"])
 
     def test_status_ready_and_name_filter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -519,6 +701,18 @@ class KmcpCliTests(unittest.TestCase):
             bad = self._run(["status", "nope", "--config", str(cfg)], self._env())
             self.assertEqual(bad.returncode, WRAP.EXIT_SETUP_ERROR)
             self.assertIn("unknown server", bad.stderr)
+
+    def test_bare_and_flag_only_invocations_run_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(Path(tmp))
+            env = dict(self._env(), MCP_PRIVATE_CONFIG=str(cfg))
+            bare = self._run([], env)
+            self.assertEqual(bare.returncode, WRAP.EXIT_NOT_READY, bare.stderr)
+            self.assertTrue(bare.stdout.startswith("SERVER "), bare.stdout)
+            self.assertIn("Agent configs:", bare.stdout)
+            flagged = self._run(["--no-sync-check"], env)
+            self.assertTrue(flagged.stdout.startswith("SERVER "), flagged.stdout)
+            self.assertNotIn("Agent configs:", flagged.stdout)
 
     def test_login_guides_without_opening_anything(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -540,7 +734,7 @@ class KmcpCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         for cmd in ("kmcp login <name>", "kmcp status", "kmcp sync", "kmcp serve"):
             self.assertIn(cmd, proc.stdout)
-        self.assertEqual(self._run([]).returncode, WRAP.EXIT_SETUP_ERROR)
+        self.assertIn("bare `km` runs `km status`", proc.stdout)
         for cmd in ("login", "status", "serve"):
             sub_help = self._run([cmd, "-h"])
             self.assertEqual(sub_help.returncode, 0)

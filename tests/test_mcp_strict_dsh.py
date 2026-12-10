@@ -105,8 +105,8 @@ class PerServerConfigDirTests(unittest.TestCase):
             cfg = self._config(root)
             row = KMCP.server_status("vendor-stg", cfg, HELPER)
             self.assertFalse(row["ready"])
-            self.assertIn("own token dir", row["detail"])
-            self.assertEqual(row["fix"], "kmcp login vendor-stg")
+            self.assertIn("own token dir", row["note"])
+            self.assertEqual(row["fix"], "km login vendor-stg")
 
 
 class DshTargetTests(unittest.TestCase):

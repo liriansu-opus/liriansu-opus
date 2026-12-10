@@ -7,8 +7,18 @@
 import * as nodeModule from "node:module";
 
 const STUB_SOURCE = `
+import { appendFileSync } from "node:fs";
 function blocked() {
   const hint = process.env.KMCP_LOGIN_HINT || "kmcp login <name>";
+  if (process.env.KMCP_EVENT_LOG) {
+    try {
+      appendFileSync(
+        process.env.KMCP_EVENT_LOG,
+        new Date().toISOString() + " " + (process.env.KMCP_SERVER_NAME || "?") + " pid=" + process.pid +
+          " needs-sign-in exiting\\n",
+      );
+    } catch {}
+  }
   process.stderr.write(
     "\\nkmcp: this MCP server needs a fresh OAuth sign-in. " +
       "Background sessions never open a browser, so this server is stopping.\\n" +

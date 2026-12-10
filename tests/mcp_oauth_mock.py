@@ -21,6 +21,8 @@ class MockState:
         self.valid_access: set[str] = set()
         self.valid_refresh: set[str] = set()
         self.refresh_ok = True
+        # Like vendors that rotate: a redeemed refresh token is never accepted again.
+        self.rotate_refresh = False
         self.counter = itertools.count(1)
         self.hits: dict[str, int] = {}
 
@@ -109,6 +111,9 @@ def _handler(state: MockState) -> type[BaseHTTPRequestHandler]:
                 refresh_ok = (
                     grant == "refresh_token" and state.refresh_ok and form.get("refresh_token") in state.valid_refresh
                 )
+                if refresh_ok and state.rotate_refresh:
+                    with state.lock:
+                        state.valid_refresh.discard(form.get("refresh_token"))
                 if code_ok or refresh_ok:
                     self._send(200, state.issue())
                 else:
