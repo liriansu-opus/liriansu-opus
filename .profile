@@ -291,32 +291,60 @@ kpy() { kex "$(kpo "${1}")" -- python; }
 ksh() { kex "$(kpo "${1}")" -- sh; }
 ktl() { stern --tail 200 --color=always "${1}" | grep -Ev ' (200|201|202|204|301|302|304) '; }
 kcl() {
-  CONTEXT=${1}
-  if [[ -z "${CONTEXT}" ]]; then
-    CURRENT=$(kc current-context)
-    CONTEXT=$(kc get-contexts -o=name | fzf --height=20 --preview='kubectl --context {} get ns' --preview-window=:50%)
-    CONTEXT=${CONTEXT:-${CURRENT}}
+  local context="${1:-}" target_ns="${2:-}" current ns prev_file c
+  prev_file="${XDG_STATE_HOME:-${HOME}/.local/state}/kctx-prev"
+  current=$(kubectl config current-context 2>/dev/null)
+  if [[ "${context}" == "-" ]]; then
+    if [[ ! -r "${prev_file}" ]]; then
+      echo "kcl: no previous context" >&2
+      return 1
+    fi
+    context=$(cat "${prev_file}")
+  elif [[ -z "${context}" ]]; then
+    context=$(kubectl config get-contexts -o=name \
+      | while IFS= read -r c; do
+          if [[ "${c}" == "${current}" ]]; then
+            printf '* %s\t%s\n' "${c}" "${c}"
+          else
+            printf '  %s\t%s\n' "${c}" "${c}"
+          fi
+        done \
+      | fzf --height=20 --with-nth=1 --delimiter=$'\t' \
+            --preview='kubectl --context {2} get ns' --preview-window=:50% \
+      | cut -f2)
+    [[ -n "${context}" ]] || return 0
   fi
-  kubectl config use-context "${CONTEXT}" > /dev/null
+  kubectl config use-context "${context}" > /dev/null || return
+  if [[ -n "${current}" && "${current}" != "${context}" ]]; then
+    mkdir -p "$(dirname "${prev_file}")" 2>/dev/null
+    printf '%s\n' "${current}" > "${prev_file}"
+  fi
+  if [[ -n "${target_ns}" ]]; then
+    kubectl config set-context --current --namespace "${target_ns}" > /dev/null || return
+  fi
+  ns=$(kubectl config view --minify -o jsonpath='{.contexts[0].context.namespace}' 2>/dev/null)
+  echo "→ ${context} (${ns:-default})"
 }
 kns() {
-  NAMESPACE=${1}
-  if [[ -z "${NAMESPACE}" ]]; then
-    NAMESPACE=$(kg ns -o=name | sed 's/namespace\///' | fzf --height=50% --preview='kubectl get all -n {}' --preview-window=:70%)
+  local ns="${1:-}" ctx
+  if [[ -z "${ns}" ]]; then
+    ns=$(kubectl get ns -o=name | sed 's|^namespace/||' | fzf --height=50% --preview='kubectl get all -n {}' --preview-window=:70%)
+    [[ -n "${ns}" ]] || return 0
   fi
-  if [[ -n "${NAMESPACE}" ]]; then
-    kubectl config set-context --current --namespace "${NAMESPACE}" > /dev/null
-  fi
+  kubectl config set-context --current --namespace "${ns}" > /dev/null || return
+  ctx=$(kubectl config current-context 2>/dev/null)
+  echo "→ ${ctx} (${ns})"
 }
 kl() {
-  POD=${1}
-  shift
-  if [[ -z "${POD}" ]]; then
-    POD=$(kg po -o=name | fzf --height=50% --preview='kubectl describe {}' --preview-window=:70%)
+  local pod="${1:-}"
+  if [[ $# -gt 0 ]]; then
+    shift
   fi
-  if [[ -n "${POD}" ]]; then
-    kubectl logs -f "${POD}" "$@"
+  if [[ -z "${pod}" ]]; then
+    pod=$(kubectl get po -o=name | fzf --height=50% --preview='kubectl describe {}' --preview-window=:70%)
+    [[ -n "${pod}" ]] || return 0
   fi
+  kubectl logs -f "${pod}" "$@"
 }
 
 # --- --- --- #
