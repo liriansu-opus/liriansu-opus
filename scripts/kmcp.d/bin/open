@@ -1,0 +1,8 @@
+#!/bin/sh
+# Second guard for background kmcp runs: shadows the system `open`
+# on PATH so nothing in the mcp-remote process tree can launch a browser.
+echo "kmcp: refused to open a browser from a background MCP session." >&2
+if [ -n "${KMCP_LOGIN_HINT:-}" ]; then
+  echo "Sign in once in a terminal: ${KMCP_LOGIN_HINT}" >&2
+fi
+exit 1

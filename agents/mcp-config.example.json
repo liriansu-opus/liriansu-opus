@@ -2,6 +2,13 @@
   "keychain_service": "my-org.agent.secrets",
   "headers_helper": "~/.local/bin/mcp-headers-helper",
   "stdio_bridge": "~/.local/bin/mcp-stdio-bridge",
+  "strict_mcp": true,
+  "oauth_bridge": {
+    "wrapper": "~/.local/bin/kmcp",
+    "command": "~/.local/share/mcp-remote/node_modules/.bin/mcp-remote",
+    "version": "0.18.0",
+    "config_dir": "~/.mcp-auth/shared"
+  },
   "servers": {
     "datadog": {
       "url": "https://mcp.datadoghq.com/v1/mcp",
@@ -33,8 +40,8 @@
     "linear": {
       "url": "https://mcp.linear.app/mcp",
       "auth": {
-        "type": "bearer",
-        "key": "LINEAR_API_KEY"
+        "type": "oauth_bridge",
+        "callback_port": 33418
       },
       "replaces_claude_connectors": [
         "claude.ai Linear"
@@ -43,42 +50,44 @@
     "mixpanel": {
       "url": "https://mcp.mixpanel.com/mcp",
       "auth": {
-        "type": "basic",
-        "username_key": "MIXPANEL_SA_USERNAME",
-        "password_key": "MIXPANEL_SA_SECRET"
+        "type": "oauth_bridge",
+        "callback_port": 33419
       },
       "replaces_claude_connectors": [
         "claude.ai Mixpanel"
       ]
     },
-    "chrome-devtools": {
-      "transport": "stdio",
-      "profile": "always",
-      "exclude_harnesses": [
-        "antigravity"
-      ],
-      "command": "npx",
-      "args": [
-        "-y",
-        "chrome-devtools-mcp@latest",
-        "--slim",
-        "--autoConnect"
-      ],
-      "codex_enabled_tools": [
-        "evaluate",
-        "navigate",
-        "screenshot"
+    "vendor-prd": {
+      "url": "https://api.vendor.example/v1/mcp",
+      "auth": {
+        "type": "oauth_bridge",
+        "callback_port": 33420,
+        "config_dir": "~/.mcp-auth/shared-vendor-prd"
+      },
+      "login_note": "Choose the production project on the consent page.",
+      "replaces_claude_connectors": [
+        "claude.ai ExampleVendor"
       ]
     },
-    "playwright": {
-      "transport": "stdio",
-      "profile": "on-demand",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@playwright/mcp@latest",
-        "--headless",
-        "--isolated"
+    "vendor-stg": {
+      "url": "https://api.vendor.example/v1/mcp",
+      "auth": {
+        "type": "oauth_bridge",
+        "callback_port": 33421,
+        "config_dir": "~/.mcp-auth/shared-vendor-stg"
+      },
+      "login_note": "Choose the staging project on the consent page."
+    },
+    "obs-prd": {
+      "url": "https://obs.example.com/mcp",
+      "auth": {
+        "type": "bearer",
+        "key": "OBS_API_KEY_PROD"
+      },
+      "codex_enabled_tools": [
+        "list_catalogs",
+        "list_tools",
+        "exec_tool"
       ]
     }
   },
@@ -88,6 +97,7 @@
         "name": "primary",
         "claude_json": "~/.claude.json",
         "settings_json": "~/.claude/settings.json",
+        "disable_mcpjson_managed": true,
         "deny_connectors": [
           "claude.ai ExampleConnectorA",
           "claude.ai ExampleConnectorB"
@@ -104,6 +114,19 @@
         "disable_plugins": [
           "example-oauth-plugin@my-marketplace"
         ]
+      },
+      {
+        "name": "auto",
+        "discover": "~/Library/Application Support/my-tool/claude-profiles/*/home",
+        "disable_mcpjson_managed": true,
+        "deny_connectors": [
+          "claude.ai ExampleConnectorA",
+          "claude.ai ExampleConnectorB"
+        ],
+        "enable_artifact": false,
+        "disable_plugins": [
+          "example-oauth-plugin@my-marketplace"
+        ]
       }
     ],
     "antigravity": [
@@ -115,13 +138,26 @@
     "codex": [
       {
         "name": "primary",
-        "config_toml": "~/.codex/config.toml"
+        "config_toml": "~/.codex/config.toml",
+        "disable_plugins": [
+          "example-plugin@example-marketplace"
+        ]
       }
     ],
     "grok": [
       {
         "name": "primary",
         "config_toml": "~/.grok/config.toml"
+      }
+    ],
+    "dsh": [
+      {
+        "name": "tui",
+        "patch_yml": "~/.dsh/profiles/dsh-tui/cordis.patch.yml"
+      },
+      {
+        "name": "headless",
+        "patch_yml": "~/.dsh/profiles/headless/cordis.patch.yml"
       }
     ]
   },

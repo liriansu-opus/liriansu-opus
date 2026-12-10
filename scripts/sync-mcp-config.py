@@ -22,6 +22,54 @@ Per-harness scoping:
     marked "disabled": true). Any leftover disabled Antigravity entry is pruned.
   - exclude_harnesses: ["antigravity", ...] removes a server from the listed
     harnesses (claude, antigravity, codex, grok) and keeps it for the rest.
+
+OAuth bridge servers (auth.type "oauth_bridge"):
+  - All harnesses run one pinned mcp-remote through `kmcp serve` against a
+    shared token directory, so one browser sign-in (`kmcp login <name>`)
+    serves every harness and account.
+  - READY only when the shared directory holds usable tokens for the server;
+    until then the server is DEFERRED and any stale entry for it is removed
+    from every harness, so nothing tries to sign in from a background session.
+
+  - auth.config_dir on one server gives it its own token directory. Two servers
+    on the same URL (for example a vendor's production and staging projects)
+    need this, because mcp-remote names token files by URL only.
+
+Claude account discovery:
+  - A targets.claude entry with "discover" (glob or list of globs of account
+    home directories) expands to one account per match. Explicit entries win
+    on duplicates. A discover entry may list disable_plugins, which then
+    applies to every discovered account.
+
+Project .mcp.json shadowing (Claude):
+  - "disable_mcpjson_managed": true on a targets.claude entry writes every
+    managed server name (except those excluding claude) into the account's
+    user settings disabledMcpjsonServers; "disable_mcpjson_servers" adds more
+    names. Once approved, a project .mcp.json entry with the same name wins over
+    the user-scope server, and while the server is deferred it would connect
+    to whatever endpoint the project pins. Existing entries are kept.
+  - Claude still prints a [Conflicting scopes] diagnostic when a project
+    .mcp.json defines a managed name with a different endpoint; only removing
+    that entry from the project file silences it.
+
+DeepSeek Harness (dsh) targets:
+  - targets.dsh entries point at a profile's cordis.patch.yml. The managed
+    servers live in one marked "- insert:" block of @deepseek-ai/dsh-mcp-client
+    rows that is rewritten as text, so every other patch entry (and any !!js
+    tag) is kept byte for byte. No YAML library is needed.
+  - Every server runs over stdio: oauth_bridge servers through `kmcp serve`,
+    keychain/bearer HTTP servers through mcp-stdio-bridge (no secret on disk).
+
+Strict mode (top-level "strict_mcp": true, or "strict" per target):
+  - Removes every MCP server that is not in "servers" from each target:
+    Claude user and project mcpServers, Antigravity mcpServers, Codex and Grok
+    [mcp_servers.*]. Deferred servers stay managed and keep their entries.
+  - "strict_keep" per target lists names to leave alone.
+  - dsh rows outside the managed block are reported, never edited.
+  - targets.codex entries may list disable_plugins to turn Codex plugins off.
+
+Drift detection compares JSON targets by parsed content, so formatting-only
+differences (such as a missing trailing newline) are not reported or rewritten.
 """
 
 from __future__ import annotations
@@ -29,6 +77,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import difflib
+import glob
 import importlib.util
 import json
 import os
@@ -46,6 +95,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 HELPER_PATH = Path(__file__).resolve().with_name("mcp-headers-helper.py")
 DEFAULT_PRIVATE_CONFIG = Path.home() / ".config" / "agents" / "mcp-private.json"
 DEFAULT_BACKUP_ROOT = Path.home() / ".cache" / "mcp-sync-backup"
+OAUTH_BRIDGE_STARTUP_TIMEOUT_SEC = 30
+JSON_KINDS = frozenset({"claude_json", "claude_settings", "antigravity_mcp", "claude_worktree_slim"})
 
 
 def _load_helper_module() -> Any:
@@ -156,7 +207,7 @@ def _server_profile(srv: dict[str, Any], srv_name: str) -> str:
     return profile
 
 
-KNOWN_HARNESSES = ("claude", "antigravity", "codex", "grok")
+KNOWN_HARNESSES = ("claude", "antigravity", "codex", "grok", "dsh")
 
 
 def _server_excluded_harnesses(srv: dict[str, Any], srv_name: str) -> set[str]:
@@ -253,6 +304,157 @@ def upsert_toml_mcp_server(content: str, server_name: str, block: str) -> str:
     return new_content
 
 
+def toml_mcp_server_names(content: str) -> list[str]:
+    """Names of every [mcp_servers.<name>] table in a TOML document."""
+    servers = tomllib.loads(content).get("mcp_servers")
+    return sorted(servers) if isinstance(servers, dict) else []
+
+
+def set_toml_plugin_enabled(content: str, plugin: str, enabled: bool) -> str:
+    """Set [plugins."<plugin>"] enabled = <bool>, preserving comments and every other table."""
+    lines = content.splitlines(keepends=True)
+    header_re = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$")
+    wanted = {f"plugins.{_toml_key(plugin)}", f"plugins.{_toml_quote(plugin)}"}
+    value = "true" if enabled else "false"
+    start = next(
+        (i for i, line in enumerate(lines) if (m := header_re.match(line)) and m.group(1).strip() in wanted),
+        None,
+    )
+    if start is None:
+        new_content = content
+        if new_content and not new_content.endswith("\n"):
+            new_content += "\n"
+        if new_content.strip():
+            new_content += "\n"
+        new_content += f"[plugins.{_toml_quote(plugin)}]\nenabled = {value}\n"
+    else:
+        end = next((j for j in range(start + 1, len(lines)) if header_re.match(lines[j])), len(lines))
+        enabled_re = re.compile(r"^\s*enabled\s*=")
+        for j in range(start + 1, end):
+            if enabled_re.match(lines[j]):
+                lines[j] = f"enabled = {value}\n"
+                break
+        else:
+            lines.insert(start + 1, f"enabled = {value}\n")
+        new_content = "".join(lines)
+    parsed = tomllib.loads(new_content)
+    if ((parsed.get("plugins") or {}).get(plugin) or {}).get("enabled") is not enabled:
+        raise ValueError(f"Could not set plugins.{plugin}.enabled in TOML")
+    return new_content
+
+
+def _strict_settings(config: dict[str, Any], target: dict[str, Any], label: str) -> tuple[bool, set[str]]:
+    """(strict, names to keep) for one target; per-target "strict" overrides top-level "strict_mcp"."""
+    strict = target.get("strict", config.get("strict_mcp", False))
+    if not isinstance(strict, bool):
+        raise ValueError(f"{label}: strict / strict_mcp must be true or false")
+    keep = target.get("strict_keep") or []
+    if not isinstance(keep, list) or not all(isinstance(k, str) for k in keep):
+        raise ValueError(f"{label}: strict_keep must be a list of server names")
+    return strict, set(keep)
+
+
+def _drop_unmanaged(entries: dict[str, Any], allowed: set[str]) -> list[str]:
+    removed = sorted(name for name in entries if name not in allowed)
+    for name in removed:
+        del entries[name]
+    return removed
+
+
+DSH_BLOCK_BEGIN = "# >>> kmcp managed MCP servers (written by sync-mcp-config; edit the private config) >>>"
+DSH_BLOCK_END = "# <<< kmcp managed MCP servers <<<"
+DSH_BEGIN_PREFIX = "# >>> kmcp managed MCP servers"
+DSH_END_PREFIX = "# <<< kmcp managed MCP servers"
+DSH_MCP_PLUGIN = "@deepseek-ai/dsh-mcp-client"
+DSH_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+_YAML_FLOW_EMPTY_RE = re.compile(r"^\[\]\s*(?:#.*)?$")
+
+
+def _yaml_str(value: str) -> str:
+    # A JSON string is a valid YAML double-quoted scalar.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_dsh_block(entries: list[tuple[str, dict[str, Any]]]) -> str:
+    """One `- insert:` patch row holding a dsh-mcp-client entry per server."""
+    lines = [DSH_BLOCK_BEGIN, "- insert:"]
+    for name, spec in entries:
+        if not DSH_SERVER_NAME_RE.match(name):
+            raise ValueError(f"dsh serverName must match [A-Za-z0-9_-]{{1,32}}: {name!r}")
+        lines += [
+            f"    - id: {_yaml_str('kmcp-' + name)}",
+            f"      name: {_yaml_str(DSH_MCP_PLUGIN)}",
+            "      config:",
+            f"        serverName: {_yaml_str(name)}",
+            "        transport: stdio",
+            f"        command: {_yaml_str(spec['command'])}",
+            f"        args: [{', '.join(_yaml_str(str(a)) for a in spec['args'])}]",
+        ]
+        if spec.get("env"):
+            lines.append("        env:")
+            lines += [f"          {_yaml_str(str(k))}: {_yaml_str(str(v))}" for k, v in spec["env"].items()]
+    lines.append(DSH_BLOCK_END)
+    return "\n".join(lines) + "\n"
+
+
+def strip_dsh_block(content: str) -> str:
+    """Remove the managed block (markers included); everything else is kept as is."""
+    lines = content.splitlines(keepends=True)
+    begins = [i for i, line in enumerate(lines) if line.startswith(DSH_BEGIN_PREFIX)]
+    ends = [i for i, line in enumerate(lines) if line.startswith(DSH_END_PREFIX)]
+    if not begins and not ends:
+        return content
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        raise ValueError("dsh patch file has a malformed kmcp managed block; fix its markers by hand")
+    return "".join(lines[: begins[0]] + lines[ends[0] + 1 :])
+
+
+def _yaml_content_lines(text: str) -> list[str]:
+    return [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def upsert_dsh_block(content: str, entries: list[tuple[str, dict[str, Any]]]) -> str:
+    """Rewrite the managed block of a dsh cordis.patch.yml (a top-level YAML patch list)."""
+    rest_lines = strip_dsh_block(content).splitlines()
+    content_lines = _yaml_content_lines("\n".join(rest_lines))
+    only_flow_empty = bool(content_lines) and all(_YAML_FLOW_EMPTY_RE.match(x.strip()) for x in content_lines)
+    if entries:
+        if only_flow_empty:
+            # `[]` plus block rows would not be valid YAML; the block alone is a list.
+            rest_lines = [x for x in rest_lines if not _YAML_FLOW_EMPTY_RE.match(x.strip())]
+        head = "\n".join(rest_lines).rstrip()
+        return (head + "\n\n" if head else "") + render_dsh_block(entries)
+    head = "\n".join(rest_lines).rstrip()
+    if not content_lines:
+        head = (head + "\n" if head else "") + "[]"
+    return head + "\n"
+
+
+def unmanaged_dsh_mcp_rows(content: str) -> bool:
+    """True when a dsh-mcp-client row exists outside the managed block."""
+    return any("dsh-mcp-client" in line for line in _yaml_content_lines(strip_dsh_block(content)))
+
+
+def _validate_oauth_bridge_layout(helper: Any, config: dict[str, Any]) -> None:
+    """Two oauth_bridge servers may not share a token file or a callback port."""
+    token_owner: dict[tuple[str, str], str] = {}
+    port_owner: dict[int, str] = {}
+    for name, srv in (config.get("servers") or {}).items():
+        if not _is_oauth_bridge(srv):
+            continue
+        url, port = helper.oauth_bridge_server(name, config)
+        key = (url, os.path.realpath(helper.oauth_bridge_config_dir(name, config)))
+        if key in token_owner:
+            raise ValueError(
+                f"oauth_bridge servers '{token_owner[key]}' and '{name}' share a URL and token directory; "
+                "give one of them its own auth.config_dir"
+            )
+        if port in port_owner:
+            raise ValueError(f"oauth_bridge servers '{port_owner[port]}' and '{name}' share callback_port {port}")
+        token_owner[key] = name
+        port_owner[port] = name
+
+
 def _deep_merge_profile(current: Any, overlay: Any) -> Any:
     if isinstance(current, dict) and isinstance(overlay, dict):
         merged = dict(current)
@@ -282,6 +484,42 @@ def _merge_denied_mcp_servers(existing: list[Any], to_add: list[str]) -> list[di
     return result
 
 
+def _merge_name_list(existing: Any, to_add: list[str]) -> list[str]:
+    """Keep existing string entries in order and append new names once."""
+    result: list[str] = []
+    for item in existing if isinstance(existing, list) else []:
+        if isinstance(item, str) and item not in result:
+            result.append(item)
+    for name in to_add:
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _mcpjson_names_to_disable(acct: dict[str, Any], servers_cfg: dict[str, Any], label: str) -> list[str]:
+    """Names to put in Claude's disabledMcpjsonServers for one account.
+
+    A project .mcp.json entry with a managed name would otherwise override the
+    user-scope server (project scope wins once approved) or, while the managed
+    server is deferred, connect to whatever endpoint the project pins.
+    """
+    names: list[str] = []
+    flag = acct.get("disable_mcpjson_managed", False)
+    if not isinstance(flag, bool):
+        raise ValueError(f"{label}: disable_mcpjson_managed must be true or false")
+    if flag:
+        for srv_name in sorted(servers_cfg):
+            if "claude" not in _server_excluded_harnesses(servers_cfg[srv_name], srv_name):
+                names.append(srv_name)
+    extra = acct.get("disable_mcpjson_servers") or []
+    if not isinstance(extra, list) or not all(isinstance(n, str) and n for n in extra):
+        raise ValueError(f"{label}: disable_mcpjson_servers must be a list of server names")
+    for name in extra:
+        if name not in names:
+            names.append(name)
+    return names
+
+
 @dataclass
 class PlannedChange:
     path: Path
@@ -293,7 +531,21 @@ class PlannedChange:
 
     @property
     def changed(self) -> bool:
-        return self.old_text != self.new_text
+        if self.old_text == self.new_text:
+            return False
+        if self.old_text is None or self.kind not in JSON_KINDS:
+            return True
+        return not _json_equivalent(self.old_text, self.new_text)
+
+
+def _json_equivalent(a: str, b: str) -> bool:
+    """True when both texts parse to the same JSON value (formatting ignored)."""
+    try:
+        ca = json.dumps(json.loads(a), sort_keys=True, ensure_ascii=False)
+        cb = json.dumps(json.loads(b), sort_keys=True, ensure_ascii=False)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return False
+    return ca == cb
 
 
 @dataclass
@@ -332,6 +584,104 @@ def _discover_worktrees(profile_cfg: dict[str, Any]) -> tuple[list[Path], list[P
     return included, excluded
 
 
+def _is_oauth_bridge(srv: dict[str, Any]) -> bool:
+    return (srv.get("auth") or {}).get("type") == "oauth_bridge"
+
+
+def _oauth_bridge_stdio(helper: Any, srv_name: str, config: dict[str, Any]) -> dict[str, Any]:
+    """Stdio launch spec that runs an oauth_bridge server through the wrapper."""
+    url, port = helper.oauth_bridge_server(srv_name, config)
+    settings = helper.oauth_bridge_settings(config)
+    config_dir = helper.oauth_bridge_config_dir(srv_name, config)
+    args = ["serve", url, str(port), "--name", srv_name, "--config-dir", config_dir]
+    if settings.get("command"):
+        args += ["--mcp-remote", settings["command"]]
+    if settings.get("node"):
+        args += ["--node", settings["node"]]
+    if settings.get("version"):
+        args += ["--expect-version", settings["version"]]
+    srv = (config.get("servers") or {})[srv_name]
+    return {
+        "transport": "stdio",
+        "command": settings["wrapper"],
+        "args": args,
+        "env": {"MCP_REMOTE_CONFIG_DIR": config_dir},
+        "startup_timeout_sec": srv.get("startup_timeout_sec", OAUTH_BRIDGE_STARTUP_TIMEOUT_SEC),
+    }
+
+
+def _effective_server(helper: Any, srv_name: str, srv: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a server into the transport/command/args/env each harness writes."""
+    if _is_oauth_bridge(srv):
+        return _oauth_bridge_stdio(helper, srv_name, config)
+    transport = _server_transport(srv, srv_name)
+    if transport == "stdio":
+        return {
+            "transport": "stdio",
+            "command": srv["command"],
+            "args": list(srv.get("args") or []),
+            "env": {str(k): str(v) for k, v in (srv.get("env") or {}).items()},
+            "startup_timeout_sec": srv.get("startup_timeout_sec"),
+        }
+    return {"transport": "http", "url": srv["url"]}
+
+
+_DISCOVER_KEYS = frozenset(
+    {"discover", "name", "claude_json", "settings_json", "deny_connectors", "enable_artifact", "disable_plugins"}
+    | {"strict", "strict_keep", "disable_mcpjson_managed", "disable_mcpjson_servers"}
+)
+
+
+def expand_claude_targets(entries: list[dict[str, Any]], notes: list[str]) -> list[dict[str, Any]]:
+    """Expand discover entries into concrete accounts; explicit entries win, order is stable."""
+    explicit: list[dict[str, Any]] = []
+    templates: list[dict[str, Any]] = []
+    for entry in entries:
+        (templates if "discover" in entry else explicit).append(entry)
+
+    seen: set[str] = set()
+    for acct in explicit:
+        seen.add(os.path.realpath(_expand(acct["claude_json"])))
+
+    discovered: list[tuple[str, dict[str, Any]]] = []
+    for tpl in templates:
+        unknown = sorted(set(tpl) - _DISCOVER_KEYS)
+        if unknown:
+            raise ValueError(f"targets.claude discover entry has unsupported keys {unknown}")
+        patterns = tpl["discover"] if isinstance(tpl["discover"], list) else [tpl["discover"]]
+        prefix = str(tpl.get("name", "discovered"))
+        for pattern in patterns:
+            for home in sorted(glob.glob(os.path.expanduser(str(pattern)))):
+                if not os.path.isdir(home):
+                    continue
+                cj = os.path.join(home, str(tpl.get("claude_json", ".claude.json")))
+                key = os.path.realpath(cj)
+                if key in seen:
+                    continue
+                seen.add(key)
+                acct: dict[str, Any] = {
+                    "name": f"{prefix}/{Path(home).parent.name[:8] or Path(home).name}",
+                    "claude_json": cj,
+                    "settings_json": os.path.join(home, str(tpl.get("settings_json", "settings.json"))),
+                    "deny_connectors": list(tpl.get("deny_connectors") or []),
+                }
+                for opt in (
+                    "enable_artifact",
+                    "disable_plugins",
+                    "strict",
+                    "strict_keep",
+                    "disable_mcpjson_managed",
+                    "disable_mcpjson_servers",
+                ):
+                    if opt in tpl:
+                        acct[opt] = tpl[opt]
+                discovered.append((key, acct))
+    discovered.sort(key=lambda item: item[0])
+    if templates:
+        notes.append(f"CLAUDE DISCOVER: {len(discovered)} account(s) found beyond explicit targets")
+    return explicit + [acct for _, acct in discovered]
+
+
 def build_sync_plan(
     config: dict[str, Any],
     *,
@@ -346,7 +696,11 @@ def build_sync_plan(
 
     ready_servers: dict[str, list[str]] = {}
     deferred_servers: dict[str, list[str]] = {}
+    # Deferred oauth_bridge servers are removed everywhere instead of preserved.
+    prune_servers: set[str] = set()
     notes: list[str] = []
+    managed = set(servers_cfg)
+    _validate_oauth_bridge_layout(helper, config)
 
     for srv_name, srv in servers_cfg.items():
         transport = _server_transport(srv, srv_name)
@@ -360,18 +714,28 @@ def build_sync_plan(
                 ready_servers[srv_name] = []
             else:
                 deferred_servers[srv_name] = missing
-                notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
+                if _is_oauth_bridge(srv):
+                    prune_servers.add(srv_name)
+                    wrapper = Path(helper.oauth_bridge_settings(config)["wrapper"]).name
+                    notes.append(
+                        f"DEFERRED {srv_name}: {'; '.join(missing)} -> removed from all harnesses until "
+                        f"signed in; run: {wrapper} login {srv_name}"
+                    )
+                else:
+                    notes.append(f"DEFERRED {srv_name}: missing keys {missing} -> preserving existing OAuth/config")
                 continue
         if profile == "on-demand":
             notes.append(
                 f"ON-DEMAND {srv_name}: disabled by default (omitted for antigravity; enable per-session when needed)"
             )
 
+    effective = {name: _effective_server(helper, name, servers_cfg[name], config) for name in ready_servers}
+
     changes: list[PlannedChange] = []
     targets = config.get("targets") or {}
 
     # 1. Claude Code accounts (.claude.json + settings.json)
-    for acct in targets.get("claude", []):
+    for acct in expand_claude_targets(list(targets.get("claude", [])), notes):
         acct_name = acct.get("name", "unnamed")
         claude_json = _expand(acct["claude_json"])
         settings_json = _expand(acct["settings_json"])
@@ -387,6 +751,8 @@ def build_sync_plan(
         else:
             data = json.loads(old_cj)
             mcp_servers = dict(data.get("mcpServers") or {})
+            for name in prune_servers:
+                mcp_servers.pop(name, None)
             claude_active: list[str] = []
             for srv_name in ready_servers:
                 srv = servers_cfg[srv_name]
@@ -395,15 +761,15 @@ def build_sync_plan(
                     continue
                 if _server_profile(srv, srv_name) == "on-demand":
                     continue
-                transport = _server_transport(srv, srv_name)
-                if transport == "stdio":
+                eff = effective[srv_name]
+                if eff["transport"] == "stdio":
                     entry: dict[str, Any] = {
                         "type": "stdio",
-                        "command": srv["command"],
-                        "args": list(srv.get("args") or []),
+                        "command": eff["command"],
+                        "args": list(eff["args"]),
                     }
-                    if srv.get("env"):
-                        entry["env"] = {str(k): str(v) for k, v in srv["env"].items()}
+                    if eff["env"]:
+                        entry["env"] = dict(eff["env"])
                     mcp_servers[srv_name] = entry
                 else:
                     mcp_servers[srv_name] = {
@@ -412,6 +778,16 @@ def build_sync_plan(
                         "headersHelper": f"{headers_helper_bin} {srv_name}",
                     }
                 claude_active.append(srv_name)
+            strict, keep = _strict_settings(config, acct, f"claude/{acct_name}")
+            if strict:
+                allowed = managed | keep
+                removed = _drop_unmanaged(mcp_servers, allowed)
+                for proj_path, proj in (data.get("projects") or {}).items():
+                    proj_servers = proj.get("mcpServers") if isinstance(proj, dict) else None
+                    if isinstance(proj_servers, dict) and proj_servers:
+                        removed += [f"{n} (project {proj_path})" for n in _drop_unmanaged(proj_servers, allowed)]
+                if removed:
+                    notes.append(f"STRICT claude/{acct_name}: removing unmanaged MCP {removed}")
             data["mcpServers"] = mcp_servers
             new_cj = _dump_json(data)
             changes.append(
@@ -448,6 +824,9 @@ def build_sync_plan(
                 sdata["enabledPlugins"] = enabled_plugins
             if acct.get("enable_artifact") is False:
                 sdata["enableArtifact"] = False
+            mcpjson_off = _mcpjson_names_to_disable(acct, servers_cfg, f"claude/{acct_name}")
+            if mcpjson_off:
+                sdata["disabledMcpjsonServers"] = _merge_name_list(sdata.get("disabledMcpjsonServers"), mcpjson_off)
             new_sj = _dump_json(sdata)
             changes.append(
                 PlannedChange(
@@ -468,6 +847,8 @@ def build_sync_plan(
         old_ag = _read_text_or_none(mcp_cfg_path)
         ag_data = json.loads(old_ag) if old_ag is not None else {"mcpServers": {}}
         ag_servers = dict(ag_data.get("mcpServers") or {})
+        for name in prune_servers:
+            ag_servers.pop(name, None)
         # Antigravity still spawns stdio servers marked "disabled": true, so a
         # disabled entry is a process leak. Omit instead of writing disabled.
         ag_active: list[str] = []
@@ -479,14 +860,15 @@ def build_sync_plan(
                 ag_servers.pop(srv_name, None)
                 continue
             ag_active.append(srv_name)
-            if _server_transport(srv, srv_name) == "stdio":
+            eff = effective[srv_name]
+            if eff["transport"] == "stdio":
                 ag_entry: dict[str, Any] = {
                     "disabled": False,
-                    "command": srv["command"],
-                    "args": list(srv.get("args") or []),
+                    "command": eff["command"],
+                    "args": list(eff["args"]),
                 }
-                if srv.get("env"):
-                    ag_entry["env"] = {str(k): str(v) for k, v in srv["env"].items()}
+                if eff["env"]:
+                    ag_entry["env"] = dict(eff["env"])
                 ag_servers[srv_name] = ag_entry
             else:
                 ag_servers[srv_name] = {
@@ -494,12 +876,17 @@ def build_sync_plan(
                     "command": stdio_bridge_bin,
                     "args": [srv_name],
                 }
-        # Deferred servers are intentionally untouched so active OAuth keeps working!
+        # Deferred keychain servers are intentionally untouched so active OAuth keeps working.
         pruned = sorted(n for n, e in ag_servers.items() if isinstance(e, dict) and e.get("disabled") is True)
         for name in pruned:
             del ag_servers[name]
         if pruned:
             notes.append(f"PRUNED antigravity/{acct_name}: disabled entries {pruned} (agy spawns them anyway)")
+        strict, keep = _strict_settings(config, acct, f"antigravity/{acct_name}")
+        if strict:
+            removed = _drop_unmanaged(ag_servers, managed | keep)
+            if removed:
+                notes.append(f"STRICT antigravity/{acct_name}: removing unmanaged MCP {removed}")
         ag_data["mcpServers"] = ag_servers
         new_ag = _dump_json(ag_data)
         changes.append(
@@ -523,6 +910,8 @@ def build_sync_plan(
             notes.append(f"SKIP codex/{acct_name}: file does not exist ({toml_path})")
             continue
         new_cx = old_cx
+        for name in sorted(prune_servers):
+            new_cx = remove_toml_mcp_server(new_cx, name)
         codex_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
@@ -531,15 +920,16 @@ def build_sync_plan(
                 continue
             codex_active.append(srv_name)
             enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
-            if _server_transport(srv, srv_name) == "stdio":
+            eff = effective[srv_name]
+            if eff["transport"] == "stdio":
                 block = _format_toml_stdio_block(
                     srv_name,
-                    command=srv["command"],
-                    args=list(srv.get("args") or []),
-                    env=srv.get("env"),
+                    command=eff["command"],
+                    args=list(eff["args"]),
+                    env=eff["env"] or None,
                     enabled=enabled_flag,
                     enabled_tools=srv.get("codex_enabled_tools"),
-                    startup_timeout_sec=srv.get("startup_timeout_sec"),
+                    startup_timeout_sec=eff["startup_timeout_sec"],
                 )
             else:
                 block = _format_toml_server_block(
@@ -551,6 +941,15 @@ def build_sync_plan(
                     enabled_tools=srv.get("codex_enabled_tools"),
                 )
             new_cx = upsert_toml_mcp_server(new_cx, srv_name, block)
+        strict, keep = _strict_settings(config, acct, f"codex/{acct_name}")
+        if strict:
+            removed = [n for n in toml_mcp_server_names(new_cx) if n not in managed | keep]
+            for name in removed:
+                new_cx = remove_toml_mcp_server(new_cx, name)
+            if removed:
+                notes.append(f"STRICT codex/{acct_name}: removing unmanaged MCP {removed}")
+        for plug in acct.get("disable_plugins") or []:
+            new_cx = set_toml_plugin_enabled(new_cx, str(plug), False)
         changes.append(
             PlannedChange(
                 path=toml_path,
@@ -572,6 +971,8 @@ def build_sync_plan(
             notes.append(f"SKIP grok/{acct_name}: file does not exist ({toml_path})")
             continue
         new_gk = old_gk
+        for name in sorted(prune_servers):
+            new_gk = remove_toml_mcp_server(new_gk, name)
         grok_active: list[str] = []
         for srv_name in ready_servers:
             srv = servers_cfg[srv_name]
@@ -580,14 +981,15 @@ def build_sync_plan(
                 continue
             grok_active.append(srv_name)
             enabled_flag = False if _server_profile(srv, srv_name) == "on-demand" else None
-            if _server_transport(srv, srv_name) == "stdio":
+            eff = effective[srv_name]
+            if eff["transport"] == "stdio":
                 block = _format_toml_stdio_block(
                     srv_name,
-                    command=srv["command"],
-                    args=list(srv.get("args") or []),
-                    env=srv.get("env"),
+                    command=eff["command"],
+                    args=list(eff["args"]),
+                    env=eff["env"] or None,
                     enabled=enabled_flag,
-                    startup_timeout_sec=srv.get("startup_timeout_sec"),
+                    startup_timeout_sec=eff["startup_timeout_sec"],
                 )
             else:
                 block = _format_toml_server_block(
@@ -598,6 +1000,13 @@ def build_sync_plan(
                     enabled=enabled_flag,
                 )
             new_gk = upsert_toml_mcp_server(new_gk, srv_name, block)
+        strict, keep = _strict_settings(config, acct, f"grok/{acct_name}")
+        if strict:
+            removed = [n for n in toml_mcp_server_names(new_gk) if n not in managed | keep]
+            for name in removed:
+                new_gk = remove_toml_mcp_server(new_gk, name)
+            if removed:
+                notes.append(f"STRICT grok/{acct_name}: removing unmanaged MCP {removed}")
         changes.append(
             PlannedChange(
                 path=toml_path,
@@ -608,7 +1017,46 @@ def build_sync_plan(
             )
         )
 
-    # 5. Active Claude coding worktrees (code-slim settings.local.json)
+    # 5. DeepSeek Harness profiles (cordis.patch.yml managed block)
+    for acct in targets.get("dsh", []):
+        acct_name = acct.get("name", "default")
+        patch_path = _expand(acct["patch_yml"])
+        if _points_into_repo(patch_path, repo_root):
+            raise RuntimeError(f"Refusing to overwrite symlink pointing into public repo: {patch_path}")
+        old_ds = _read_text_or_none(patch_path)
+        if old_ds is None:
+            notes.append(f"SKIP dsh/{acct_name}: file does not exist ({patch_path})")
+            continue
+        dsh_entries: list[tuple[str, dict[str, Any]]] = []
+        for srv_name in ready_servers:
+            srv = servers_cfg[srv_name]
+            # dsh-mcp-client has no per-session opt-in, so on-demand servers are omitted like Antigravity.
+            if _server_profile(srv, srv_name) == "on-demand" or "dsh" in _server_excluded_harnesses(srv, srv_name):
+                continue
+            eff = effective[srv_name]
+            if eff["transport"] == "stdio":
+                spec = {"command": eff["command"], "args": list(eff["args"]), "env": dict(eff["env"] or {})}
+            else:
+                spec = {"command": stdio_bridge_bin, "args": [srv_name], "env": {}}
+            dsh_entries.append((srv_name, spec))
+        new_ds = upsert_dsh_block(old_ds, dsh_entries)
+        strict, _keep = _strict_settings(config, acct, f"dsh/{acct_name}")
+        if strict and unmanaged_dsh_mcp_rows(new_ds):
+            notes.append(
+                f"STRICT dsh/{acct_name}: dsh-mcp-client rows outside the kmcp block are left as is; "
+                f"remove them by hand ({patch_path})"
+            )
+        changes.append(
+            PlannedChange(
+                path=patch_path,
+                kind="dsh_yaml",
+                old_text=old_ds,
+                new_text=new_ds,
+                summary=f"dsh/{acct_name} cordis.patch.yml ({', '.join(n for n, _ in dsh_entries) or 'none'})",
+            )
+        )
+
+    # 6. Active Claude coding worktrees (code-slim settings.local.json)
     wt_cfg = config.get("claude_worktree_profiles")
     if wt_cfg:
         profile_path = _expand(wt_cfg["profile_json"])
